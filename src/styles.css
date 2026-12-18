@@ -34,10 +34,11 @@ html, body {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
 }
 #out {
   flex: 1 1 auto;
-  min-height: 2.7em;
+  min-height: 1.5em;
   overflow-y: auto;
   font-size: 22px;
   white-space: pre-wrap;
@@ -55,9 +56,14 @@ html, body {
   background: var(--accent);
 }
 #out.shift::after { height: 1.25em; background: #f2c14e; }
-#status { margin-top: 4px; color: var(--dim); font-size: 13px; min-height: 1.35em; }
-#hud { margin-top: 2px; color: #6d7a8e; font-size: 12px; font-variant-numeric: tabular-nums; }
-#settings button { margin: 6px 0; }
+#status { flex: none; margin-top: 4px; color: var(--dim); font-size: 13px; min-height: 1.35em; }
+#hud { flex: none; margin-top: 2px; color: #6d7a8e; font-size: 12px; font-variant-numeric: tabular-nums; }
+#settings button, .panel button { margin: 6px 6px 6px 0; }
+#prompt { flex: none; margin-bottom: 8px; padding: 8px 10px; border: 1px solid #f2c14e; border-radius: 10px; }
+#prompt[hidden] { display: none; }
+#prompt-text { font-size: 18px; color: #f2c14e; }
+#prompt-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; color: var(--dim); font-size: 13px; }
+#prompt-bar button { flex: none; min-height: 36px; }
 #stage-wrap {
   grid-row: 2;
   min-height: 0;
@@ -100,7 +106,7 @@ button {
 button.primary { background: var(--accent); border-color: var(--accent); color: #06130c; }
 button.active { border-color: #f2c14e; color: #f2c14e; }
 button:disabled { opacity: 0.45; }
-#settings {
+#settings, .panel {
   position: fixed;
   inset: 0;
   z-index: 5;
@@ -111,8 +117,9 @@ button:disabled { opacity: 0.45; }
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
 }
-#settings[hidden] { display: none; }
-#settings h2 { margin: 0 0 12px; font-size: 18px; }
+#settings[hidden], .panel[hidden] { display: none; }
+#settings h2, .panel h2 { margin: 18px 0 12px; font-size: 18px; }
+#settings h2:first-child, .panel h2:first-child { margin-top: 0; }
 #settings label { display: block; margin: 14px 0 4px; max-width: 520px; }
 #settings label.check { display: flex; gap: 10px; align-items: center; }
 #settings input[type="range"] { display: block; width: 100%; margin-top: 6px; }

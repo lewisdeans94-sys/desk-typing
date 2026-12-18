@@ -10,6 +10,7 @@ import {
 } from './geometry';
 import { findTap, HandTracker, rankFingers, type Frame, type HandSample } from './fingers';
 import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, KEY_PITCH_MM, keyAt, pressKey, type TextState } from './layout';
+import { downloadFile, SAMPLE_MAX_MS, SAMPLE_PROMPT, SampleRecorder, shareFiles, type SampleFiles } from './sample';
 import { recentPeak, SpikeDetector } from './triggers';
 
 // ---------- Settings and saved state ----------
@@ -172,6 +173,7 @@ function renderText(): void {
 
 let landmarker: HandLandmarker | null = null;
 const tracker = new HandTracker();
+const sample = new SampleRecorder();
 const frames: Frame[] = [];
 let hands: HandSample[] = [];
 let running = false;
@@ -195,12 +197,19 @@ async function createLandmarker(): Promise<HandLandmarker> {
   }
 }
 
-function processFrame(): void {
+function processFrame(shownAt?: number): void {
   if (!running || !landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
-  const now = performance.now();
+  const clock = performance.now();
+  // When the browser says when this picture reached the screen, trust that over "now": the page
+  // may have been busy and be running late.
+  const now = shownAt !== undefined && shownAt <= clock && clock - shownAt < 150 ? shownAt : clock;
   const result = landmarker.detectForVideo(video, now);
   hands = tracker.assign(result.landmarks);
+  if (sample.active) {
+    const sides = result.handedness.map((h) => h[0]?.categoryName ?? '');
+    sample.frame(now, video.currentTime, result.landmarks, hands.map((h) => h.id), sides);
+  }
   // The picture is older than the sound of the same tap; shift it back by the camera delay.
   frames.push({ t: now - settings.lagMs, hands });
   while (frames.length && frames[0]!.t < now - 1500) frames.shift();
@@ -209,8 +218,8 @@ function processFrame(): void {
   resolveTaps(now);
 }
 
-function frameLoop(): void {
-  processFrame();
+function frameLoop(_now?: number, meta?: { presentationTime?: number }): void {
+  processFrame(meta?.presentationTime);
   if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(frameLoop);
   else requestAnimationFrame(frameLoop);
 }
@@ -237,8 +246,10 @@ interface Mark {
 let lastMark: Mark | null = null;
 let flashKey: { id: string; t: number } | null = null;
 
-function onTrigger(time: number): void {
-  if (!running || calibrating || time - lastTrigger < MERGE_MS) return;
+function onTrigger(time: number, source: string): void {
+  const used = running && !calibrating && time - lastTrigger >= MERGE_MS;
+  sample.trigger(time, source, used);
+  if (!used) return;
   lastTrigger = time;
   pending.push(time);
 }
@@ -262,6 +273,7 @@ function resolveTaps(now: number): void {
             ? 'Heard a tap, but the camera was too slow to see which finger.'
             : 'Heard a tap, but saw no hands. Keep whole hands in the picture.',
       );
+      sample.tap({ t: time, key: null, why: best ? 'no finger moved enough' : 'no hands', score: best?.score ?? null });
       continue;
     }
     if (tuning) {
@@ -274,6 +286,7 @@ function resolveTaps(now: number): void {
     const spot = tipOnKeyboard(tap.at);
     const key = spot ? keyAt(spot.x, spot.y) : null;
     lastMark = { at: tap.at, t: now, hit: !!key };
+    sample.tap({ t: time, key: key?.id ?? null, hand: tap.handId, finger: tap.finger, score: tap.score, at: tap.at, spot });
     if (!key) {
       setStatus('Tap landed outside the keyboard.');
       continue;
@@ -340,20 +353,53 @@ function startAudio(stream: MediaStream): boolean {
   const highpass = audio.createBiquadFilter();
   highpass.type = 'highpass';
   highpass.frequency.value = 300; // drop desk rumble and hum, keep the click of a tap
-  const analyser = audio.createAnalyser();
-  analyser.fftSize = 1024;
   const silent = audio.createGain();
   silent.gain.value = 0; // Safari only runs nodes that lead to the output
-  source.connect(highpass).connect(analyser).connect(silent).connect(audio.destination);
+  source.connect(highpass);
 
-  const buffer = new Float32Array(analyser.fftSize);
-  const newest = Math.round(audio.sampleRate * 0.012);
-  setInterval(() => {
-    analyser.getFloatTimeDomainData(buffer);
-    const now = performance.now();
-    micLevel = recentPeak(buffer, newest);
-    if (micDetector.push(micLevel, now)) onTrigger(now);
-  }, 8);
+  const heard = (level: number, time: number) => {
+    micLevel = level;
+    sample.mic(time, level);
+    if (micDetector.push(level, time)) onTrigger(time, 'mic');
+  };
+
+  const pollAnalyser = () => {
+    // Older browsers: sample the sound from the page. Scan everything since the last look, because
+    // the page stalls for a few tens of milliseconds whenever it processes a camera picture.
+    const analyser = audio.createAnalyser();
+    analyser.fftSize = 2048;
+    highpass.connect(analyser).connect(silent).connect(audio.destination);
+    const buffer = new Float32Array(analyser.fftSize);
+    let last = performance.now();
+    setInterval(() => {
+      analyser.getFloatTimeDomainData(buffer);
+      const now = performance.now();
+      const fresh = Math.min(buffer.length, Math.ceil(((now - last) / 1000) * audio.sampleRate) + 64);
+      last = now;
+      heard(recentPeak(buffer, fresh), now);
+    }, 8);
+  };
+
+  if (!audio.audioWorklet) {
+    pollAnalyser();
+    return true;
+  }
+  audio.audioWorklet
+    .addModule(new URL('./tap-worklet.js', document.baseURI).href)
+    .then(() => {
+      const meter = new AudioWorkletNode(audio, 'tap-meter', { numberOfOutputs: 1 });
+      highpass.connect(meter).connect(silent).connect(audio.destination);
+      // Messages carry the audio clock. They can arrive late but never early, so the smallest
+      // gap seen between the page clock and the audio clock is the true offset between them.
+      let offset = Infinity;
+      meter.port.onmessage = (e: MessageEvent<[number, number]>) => {
+        const [audioTime, level] = e.data;
+        const now = performance.now();
+        offset = Math.min(offset + 0.002, now - audioTime * 1000); // creep allows for clock drift
+        heard(level, audioTime * 1000 + offset);
+      };
+    })
+    .catch(pollAnalyser);
   return true;
 }
 
@@ -368,7 +414,8 @@ function startMotion(): void {
     smooth.z += (a.z - smooth.z) * 0.2;
     motionLevel = Math.hypot(a.x - smooth.x, a.y - smooth.y, a.z - smooth.z);
     const now = performance.now();
-    if (motionDetector.push(motionLevel, now) && settings.motionOn) onTrigger(now);
+    sample.motion(now, a.x, a.y, a.z);
+    if (motionDetector.push(motionLevel, now) && settings.motionOn) onTrigger(now, 'motion');
   });
 }
 
@@ -479,7 +526,7 @@ function fitStage(): void {
   const vh = video.videoHeight || 3;
   const aspect = (view.w * vw) / (view.h * vh);
   // Upright phone: the view takes what it needs, up to most of the screen, and the text gets the rest.
-  const maxHeight = sideBySide.matches ? wrap.clientHeight : app.clientHeight * 0.6;
+  const maxHeight = sideBySide.matches ? wrap.clientHeight : app.clientHeight * 0.5;
   const width = Math.min(wrap.clientWidth, maxHeight * aspect);
   stage.style.width = `${Math.floor(width)}px`;
   stage.style.height = `${Math.floor(width / aspect)}px`;
@@ -730,6 +777,58 @@ applyRotate();
 $('btn-settings').addEventListener('click', () => (settingsPanel.hidden = false));
 $('btn-close-settings').addEventListener('click', () => (settingsPanel.hidden = true));
 
+// ---------- Recording a sample for tuning ----------
+
+let sampleFiles: SampleFiles | null = null;
+let sampleTimer = 0;
+
+function startSample(): void {
+  settingsPanel.hidden = true;
+  if (!started || !stream) return setStatus('Press Start first.');
+  if (!running) btnStart.click();
+  textState = { text: '', shift: false };
+  renderText();
+  sample.start(stream, {
+    video: { width: video.videoWidth, height: video.videoHeight },
+    quad,
+    placed,
+    settings: { ...settings },
+    camera,
+  });
+  $('prompt-text').textContent = SAMPLE_PROMPT;
+  $('prompt').hidden = false;
+  setStatus('Recording. Type the sentence above on the desk at a steady pace. Do not correct mistakes.');
+  sampleTimer = window.setInterval(() => {
+    const ms = performance.now() - sample.startedAt;
+    $('prompt-time').textContent = `Recording ${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+    if (ms > SAMPLE_MAX_MS) void stopSample();
+  }, 250);
+}
+
+async function stopSample(): Promise<void> {
+  if (!sample.active) return;
+  clearInterval(sampleTimer);
+  $('prompt').hidden = true;
+  setStatus('Saving the sample…');
+  sampleFiles = await sample.stop({ typed: textState.text });
+  const mb = (f: File | null) => (f ? `${(f.size / 1e6).toFixed(1)} MB` : 'not available on this browser');
+  $('sample-sizes').textContent = `Video: ${mb(sampleFiles.video)}. Data: ${mb(sampleFiles.data)}.`;
+  $<HTMLButtonElement>('btn-sample-video').disabled = !sampleFiles.video;
+  $('sample-done').hidden = false;
+  setStatus('Sample recorded.');
+}
+
+$('btn-sample').addEventListener('click', startSample);
+$('btn-stop-sample').addEventListener('click', () => void stopSample());
+$('btn-sample-share').addEventListener('click', async () => {
+  if (!sampleFiles) return;
+  const files = [sampleFiles.video, sampleFiles.data].filter((f): f is File => !!f);
+  if (!(await shareFiles(files))) $('sample-sizes').textContent = 'Sharing is not available here. Use the two download buttons instead.';
+});
+$('btn-sample-video').addEventListener('click', () => sampleFiles?.video && downloadFile(sampleFiles.video));
+$('btn-sample-data').addEventListener('click', () => sampleFiles && downloadFile(sampleFiles.data));
+$('btn-sample-close').addEventListener('click', () => ($('sample-done').hidden = true));
+
 $('btn-clear').addEventListener('click', () => {
   textState = { text: '', shift: false };
   renderText();
@@ -761,7 +860,7 @@ draw();
 // A handle for trying things from the browser console (and for automated checks).
 Object.assign(window, {
   deskTyping: {
-    tap: () => onTrigger(performance.now()),
+    tap: () => onTrigger(performance.now(), 'test'),
     tune: startTuning,
     state: () => ({ running, fps, hands, camera, tipHeightMm: settings.tipHeightMm, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
   },

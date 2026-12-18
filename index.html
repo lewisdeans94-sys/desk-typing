@@ -19,6 +19,10 @@
       </div>
 
       <section id="output-bar">
+        <div id="prompt" hidden>
+          <div id="prompt-text"></div>
+          <div id="prompt-bar"><span id="prompt-time">Recording 0:00</span><button id="btn-stop-sample">Stop</button></div>
+        </div>
         <div id="out" aria-live="polite"></div>
         <div id="status">Stand the phone upright at the back of the desk, screen facing you, then press Start.</div>
         <div id="hud"></div>
@@ -64,7 +68,20 @@
         </label>
 
         <p><a href="./print.html" target="_blank" rel="noopener">Printable keyboard sheet</a></p>
-        <button id="btn-close-settings" class="primary">Done</button>
+        <h2>Help improve accuracy</h2>
+        <p class="hint">Records the camera (with sound) and what the app measured while you type a set sentence, for up to two minutes. The files stay on this phone until you save or share them. The video shows everything the camera sees.</p>
+        <button id="btn-sample">Record a sample</button>
+
+        <div><button id="btn-close-settings" class="primary">Done</button></div>
+      </aside>
+
+      <aside id="sample-done" class="panel" hidden>
+        <h2>Sample recorded</h2>
+        <p id="sample-sizes" class="hint"></p>
+        <button id="btn-sample-share" class="primary">Share or save both files</button>
+        <button id="btn-sample-video">Download video</button>
+        <button id="btn-sample-data">Download data</button>
+        <div><button id="btn-sample-close">Close</button></div>
       </aside>
     </main>
     <script type="module" src="./src/main.ts"></script>

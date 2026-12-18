@@ -35,6 +35,8 @@ Add `?cpu` to the address if hand tracking misbehaves on a device.
 | `src/layout.ts` | The keyboard in key units, point → key lookup, text editing. |
 | `src/triggers.ts` | Spike detection for "a tap happened now" (microphone, motion sensor). |
 | `src/fingers.ts` | Hand tracking across frames; picks the finger that moved around a tap. |
+| `src/sample.ts` | Records a sample for tuning: camera video with sound plus a log of landmarks, sound and motion levels, heard taps and chosen keys. |
+| `public/tap-worklet.js` | Listens to the microphone on the audio thread so no tap is missed while the page is busy. |
 | `src/main.ts` | Camera, MediaPipe hand tracking, sensors, drawing, settings. |
 | `src/print.ts`, `print.html` | The printable keyboard sheet (19 mm keys). |
 
