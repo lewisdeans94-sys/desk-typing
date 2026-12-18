@@ -1,0 +1,591 @@
+import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { applyHomography, homographyFrom, type Homography, type Pt } from './geometry';
+import { findTap, HandTracker, rankFingers, type Frame, type HandSample } from './fingers';
+import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, keyAt, pressKey, type TextState } from './layout';
+import { recentPeak, SpikeDetector } from './triggers';
+
+// ---------- Settings and saved state ----------
+
+interface Settings {
+  rotate: boolean;
+  backCamera: boolean;
+  showHands: boolean;
+  micRatio: number;
+  motionOn: boolean;
+  motionRatio: number;
+  minScore: number;
+  lagMs: number;
+}
+
+const DEFAULTS: Settings = {
+  rotate: true,
+  backCamera: false,
+  showHands: true,
+  micRatio: 4,
+  motionOn: true,
+  motionRatio: 5,
+  minScore: 0.05,
+  lagMs: 60,
+};
+
+function load<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function save(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage can be unavailable (private browsing); the app still works for this visit.
+  }
+}
+
+const settings = load('desk-typing.settings', DEFAULTS);
+
+/** Keyboard corners in raw camera coordinates (0..1), clockwise from the Q corner. */
+function defaultQuad(): Pt[] {
+  // A sensible trapezoid as seen on screen; converted to camera coordinates if the view is turned.
+  const shown: Pt[] = [
+    { x: 0.18, y: 0.36 },
+    { x: 0.82, y: 0.36 },
+    { x: 0.74, y: 0.72 },
+    { x: 0.26, y: 0.72 },
+  ];
+  return shown.map(toCamera);
+}
+
+function toCamera(p: Pt): Pt {
+  return settings.rotate ? { x: 1 - p.x, y: 1 - p.y } : p;
+}
+
+let quad: Pt[] = load<{ quad: Pt[] | null }>('desk-typing.quad', { quad: null }).quad ?? defaultQuad();
+let toKeys: Homography | null = null; // camera image → key units
+let toImage: Homography | null = null; // key units → camera image
+
+const KEY_CORNERS: Pt[] = [
+  { x: 0, y: 0 },
+  { x: KEYBOARD_WIDTH, y: 0 },
+  { x: KEYBOARD_WIDTH, y: KEYBOARD_HEIGHT },
+  { x: 0, y: KEYBOARD_HEIGHT },
+];
+
+function updateHomography(): void {
+  toKeys = homographyFrom(quad, KEY_CORNERS);
+  toImage = homographyFrom(KEY_CORNERS, quad);
+}
+updateHomography();
+
+// ---------- Elements ----------
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const video = $<HTMLVideoElement>('video');
+const canvas = $<HTMLCanvasElement>('overlay');
+const ctx = canvas.getContext('2d')!;
+const stage = $('stage');
+const out = $('out');
+const statusEl = $('status');
+const btnStart = $<HTMLButtonElement>('btn-start');
+const btnCalibrate = $<HTMLButtonElement>('btn-calibrate');
+const settingsPanel = $('settings');
+
+function setStatus(text: string): void {
+  statusEl.textContent = text;
+}
+
+// ---------- Typed text ----------
+
+let textState: TextState = { text: '', shift: false };
+
+function renderText(): void {
+  out.textContent = textState.text;
+  out.classList.toggle('shift', textState.shift);
+  out.scrollTop = out.scrollHeight;
+}
+
+// ---------- Hand tracking ----------
+
+let landmarker: HandLandmarker | null = null;
+const tracker = new HandTracker();
+const frames: Frame[] = [];
+let hands: HandSample[] = [];
+let running = false;
+let fps = 0;
+let lastFrameAt = 0;
+let lastVideoTime = -1;
+
+async function createLandmarker(): Promise<HandLandmarker> {
+  const fileset = await FilesetResolver.forVisionTasks(new URL('./wasm', document.baseURI).href);
+  const options = (delegate: 'GPU' | 'CPU') => ({
+    baseOptions: { modelAssetPath: new URL('./models/hand_landmarker.task', document.baseURI).href, delegate },
+    runningMode: 'VIDEO' as const,
+    numHands: 2,
+  });
+  // Add ?cpu to the address to skip the graphics chip, if tracking misbehaves on a device.
+  if (new URLSearchParams(location.search).has('cpu')) return HandLandmarker.createFromOptions(fileset, options('CPU'));
+  try {
+    return await HandLandmarker.createFromOptions(fileset, options('GPU'));
+  } catch {
+    return await HandLandmarker.createFromOptions(fileset, options('CPU'));
+  }
+}
+
+function processFrame(): void {
+  if (!running || !landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const now = performance.now();
+  const result = landmarker.detectForVideo(video, now);
+  hands = tracker.assign(result.landmarks);
+  // The picture is older than the sound of the same tap; shift it back by the camera delay.
+  frames.push({ t: now - settings.lagMs, hands });
+  while (frames.length && frames[0]!.t < now - 1500) frames.shift();
+  if (lastFrameAt) fps += (1000 / (now - lastFrameAt) - fps) * 0.1;
+  lastFrameAt = now;
+  resolveTaps(now);
+}
+
+function frameLoop(): void {
+  processFrame();
+  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(frameLoop);
+  else requestAnimationFrame(frameLoop);
+}
+
+// ---------- Tap triggers (microphone and motion sensor) ----------
+
+const TAP_BEFORE_MS = 130;
+const TAP_AFTER_MS = 70;
+/** The microphone and the motion sensor both notice the same tap; merge them. */
+const MERGE_MS = 100;
+
+const micDetector = new SpikeDetector({ ratio: settings.micRatio, floor: 0.012, refractoryMs: 90 });
+const motionDetector = new SpikeDetector({ ratio: settings.motionRatio, floor: 0.04, refractoryMs: 90 });
+let micLevel = 0;
+let motionLevel = 0;
+let lastTrigger = -Infinity;
+const pending: number[] = [];
+
+interface Mark {
+  at: Pt;
+  t: number;
+  hit: boolean;
+}
+let lastMark: Mark | null = null;
+let flashKey: { id: string; t: number } | null = null;
+
+function onTrigger(time: number): void {
+  if (!running || calibrating || time - lastTrigger < MERGE_MS) return;
+  lastTrigger = time;
+  pending.push(time);
+}
+
+/** Decide each heard tap once the camera has caught up with it. */
+function resolveTaps(now: number): void {
+  const newest = frames[frames.length - 1]?.t ?? -Infinity;
+  while (pending.length) {
+    const time = pending[0]!;
+    if (newest < time + TAP_AFTER_MS && now - time < 450) return;
+    pending.shift();
+    const win = { beforeMs: TAP_BEFORE_MS, afterMs: TAP_AFTER_MS, minScore: settings.minScore };
+    const tap = findTap(frames, time, win);
+    if (!tap) {
+      const best = rankFingers(frames, time, win)[0];
+      setStatus(best ? `Heard a tap, but no finger moved enough (${best.score.toFixed(3)}).` : 'Heard a tap, but saw no hands.');
+      continue;
+    }
+    const key = toKeys ? keyAt(...xy(applyHomography(toKeys, tap.at))) : null;
+    lastMark = { at: tap.at, t: now, hit: !!key };
+    if (!key) {
+      setStatus('Tap landed outside the keyboard.');
+      continue;
+    }
+    textState = pressKey(textState, key.id);
+    flashKey = { id: key.id, t: now };
+    renderText();
+    setStatus(`${key.label}  ·  movement ${tap.score.toFixed(3)}  ·  ${fps.toFixed(0)} fps`);
+  }
+}
+
+function xy(p: Pt): [number, number] {
+  return [p.x, p.y];
+}
+
+function startAudio(stream: MediaStream): boolean {
+  if (!stream.getAudioTracks().length) return false;
+  const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const audio = new AudioCtx();
+  void audio.resume();
+  const source = audio.createMediaStreamSource(stream);
+  const highpass = audio.createBiquadFilter();
+  highpass.type = 'highpass';
+  highpass.frequency.value = 300; // drop desk rumble and hum, keep the click of a tap
+  const analyser = audio.createAnalyser();
+  analyser.fftSize = 1024;
+  const silent = audio.createGain();
+  silent.gain.value = 0; // Safari only runs nodes that lead to the output
+  source.connect(highpass).connect(analyser).connect(silent).connect(audio.destination);
+
+  const buffer = new Float32Array(analyser.fftSize);
+  const newest = Math.round(audio.sampleRate * 0.012);
+  setInterval(() => {
+    analyser.getFloatTimeDomainData(buffer);
+    const now = performance.now();
+    micLevel = recentPeak(buffer, newest);
+    if (micDetector.push(micLevel, now)) onTrigger(now);
+  }, 8);
+  return true;
+}
+
+function startMotion(): void {
+  const smooth = { x: 0, y: 0, z: 0 };
+  window.addEventListener('devicemotion', (e) => {
+    const a = e.acceleration?.x != null ? e.acceleration : e.accelerationIncludingGravity;
+    if (!a || a.x == null || a.y == null || a.z == null) return;
+    // Subtract the slow part (gravity, the phone settling) and keep the sharp jolt.
+    smooth.x += (a.x - smooth.x) * 0.2;
+    smooth.y += (a.y - smooth.y) * 0.2;
+    smooth.z += (a.z - smooth.z) * 0.2;
+    motionLevel = Math.hypot(a.x - smooth.x, a.y - smooth.y, a.z - smooth.z);
+    const now = performance.now();
+    if (motionDetector.push(motionLevel, now) && settings.motionOn) onTrigger(now);
+  });
+}
+
+async function askMotionPermission(): Promise<boolean> {
+  const dm = window.DeviceMotionEvent as unknown as { requestPermission?: () => Promise<string> } | undefined;
+  if (!dm) return false;
+  if (typeof dm.requestPermission !== 'function') return true;
+  try {
+    return (await dm.requestPermission()) === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+// ---------- Camera ----------
+
+let stream: MediaStream | null = null;
+let audioStarted = false;
+
+async function openCamera(withAudio: boolean): Promise<MediaStream> {
+  const videoWants: MediaTrackConstraints = {
+    facingMode: settings.backCamera ? 'environment' : 'user',
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    frameRate: { ideal: 60 },
+  };
+  // Phones "clean up" microphone sound for calls, which removes exactly the taps we listen for.
+  const audioWants: MediaTrackConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  if (!withAudio) return navigator.mediaDevices.getUserMedia({ video: videoWants });
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video: videoWants, audio: audioWants });
+  } catch {
+    return navigator.mediaDevices.getUserMedia({ video: videoWants });
+  }
+}
+
+async function showCamera(withAudio: boolean): Promise<void> {
+  stream?.getVideoTracks().forEach((t) => t.stop());
+  const next = await openCamera(withAudio);
+  if (stream && !withAudio) stream.getAudioTracks().forEach((t) => next.addTrack(t));
+  stream = next;
+  video.srcObject = stream;
+  await video.play();
+}
+
+let wakeLock: { release(): Promise<void> } | null = null;
+async function keepAwake(): Promise<void> {
+  try {
+    const nav = navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<{ release(): Promise<void> }> } };
+    wakeLock = (await nav.wakeLock?.request('screen')) ?? null;
+  } catch {
+    wakeLock = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) void keepAwake();
+});
+
+let started = false;
+async function start(): Promise<void> {
+  btnStart.disabled = true;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('This browser cannot open the camera here. Open the page over https in Safari.');
+    }
+    // Ask for motion first: iOS only shows that prompt straight after a tap.
+    const motionOk = await askMotionPermission();
+    setStatus('Opening the camera…');
+    await showCamera(true);
+    audioStarted = startAudio(stream!);
+    if (motionOk) startMotion();
+    setStatus('Loading hand tracking…');
+    landmarker ??= await createLandmarker();
+    started = true;
+    running = true;
+    frameLoop();
+    void keepAwake();
+    btnStart.textContent = 'Pause';
+    btnCalibrate.disabled = false;
+    const heard = [audioStarted ? 'microphone' : '', motionOk ? 'motion sensor' : ''].filter(Boolean).join(' and ');
+    setStatus(
+      heard
+        ? `Ready. Listening for taps with the ${heard}. Press "Place keyboard" to line the keys up.`
+        : 'No microphone or motion sensor allowed, so taps cannot be heard. Allow the microphone and reload.',
+    );
+  } catch (err) {
+    setStatus(`Could not start: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    btnStart.disabled = false;
+  }
+}
+
+btnStart.addEventListener('click', () => {
+  if (!started) return void start();
+  running = !running;
+  btnStart.textContent = running ? 'Pause' : 'Resume';
+  setStatus(running ? 'Typing on.' : 'Paused.');
+});
+
+/** Fit the camera picture inside its area without stretching it. */
+function fitStage(): void {
+  const wrap = stage.parentElement!;
+  const aspect = video.videoWidth ? video.videoWidth / video.videoHeight : 4 / 3;
+  const width = Math.min(wrap.clientWidth, wrap.clientHeight * aspect);
+  stage.style.width = `${Math.floor(width)}px`;
+  stage.style.height = `${Math.floor(width / aspect)}px`;
+}
+video.addEventListener('resize', fitStage);
+new ResizeObserver(fitStage).observe(stage.parentElement!);
+
+// ---------- Placing the keyboard ----------
+
+let calibrating = false;
+let dragging = -1;
+
+btnCalibrate.addEventListener('click', () => {
+  calibrating = !calibrating;
+  btnCalibrate.classList.toggle('active', calibrating);
+  btnCalibrate.textContent = calibrating ? 'Done placing' : 'Place keyboard';
+  setStatus(
+    calibrating
+      ? 'Drag markers 1–4 onto the corners of your keyboard (1 = Q corner, then clockwise). Typing is off meanwhile.'
+      : 'Keyboard placed.',
+  );
+});
+
+/** Pointer position in raw camera coordinates (0..1), undoing the turned view. */
+function pointerToCamera(e: PointerEvent): Pt {
+  const r = canvas.getBoundingClientRect();
+  return toCamera({ x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!calibrating) return;
+  const p = pointerToCamera(e);
+  const aspect = canvas.width / Math.max(canvas.height, 1);
+  let best = -1;
+  let bestD = 0.12;
+  quad.forEach((q, i) => {
+    const d = Math.hypot(q.x - p.x, (q.y - p.y) / aspect);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  });
+  if (best < 0) return;
+  dragging = best;
+  canvas.setPointerCapture(e.pointerId);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (dragging < 0) return;
+  const p = pointerToCamera(e);
+  quad[dragging] = { x: Math.min(1, Math.max(0, p.x)), y: Math.min(1, Math.max(0, p.y)) };
+  updateHomography();
+});
+
+const endDrag = () => {
+  if (dragging < 0) return;
+  dragging = -1;
+  save('desk-typing.quad', { quad });
+};
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+// ---------- Drawing ----------
+
+function resizeCanvas(): void {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(canvas.clientWidth * dpr);
+  const h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
+/** Text that reads the right way up even when the whole view is turned round. */
+function label(text: string, x: number, y: number, size: number, colour: string): void {
+  ctx.save();
+  ctx.translate(x, y);
+  if (settings.rotate) ctx.rotate(Math.PI);
+  ctx.font = `600 ${size}px system-ui, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = colour;
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+function draw(): void {
+  requestAnimationFrame(draw);
+  resizeCanvas();
+  const now = performance.now();
+  if (pending.length) resolveTaps(now);
+  const W = canvas.width;
+  const H = canvas.height;
+  const px = (p: Pt): Pt => ({ x: p.x * W, y: p.y * H });
+  ctx.clearRect(0, 0, W, H);
+
+  if (toImage) {
+    const h = toImage;
+    for (const key of KEYS) {
+      const corners = [
+        { x: key.x, y: key.y },
+        { x: key.x + key.w, y: key.y },
+        { x: key.x + key.w, y: key.y + 1 },
+        { x: key.x, y: key.y + 1 },
+      ].map((c) => px(applyHomography(h, c)));
+      ctx.beginPath();
+      corners.forEach((c, i) => (i ? ctx.lineTo(c.x, c.y) : ctx.moveTo(c.x, c.y)));
+      ctx.closePath();
+      const lit = flashKey && flashKey.id === key.id ? Math.max(0, 1 - (now - flashKey.t) / 300) : 0;
+      ctx.fillStyle = lit ? `rgba(76,195,138,${0.2 + 0.6 * lit})` : 'rgba(10,14,20,0.28)';
+      ctx.fill();
+      ctx.lineWidth = Math.max(1, W / 700);
+      ctx.strokeStyle = 'rgba(232,237,244,0.75)';
+      ctx.stroke();
+      const centre = px(applyHomography(h, { x: key.x + key.w / 2, y: key.y + 0.5 }));
+      const size = Math.max(9, Math.hypot(corners[1]!.x - corners[0]!.x, corners[1]!.y - corners[0]!.y) / key.w * 0.42);
+      label(key.label, centre.x, centre.y, key.id === 'space' ? size * 0.7 : size, 'rgba(255,255,255,0.92)');
+    }
+  }
+
+  if (settings.showHands) {
+    for (const hand of hands) {
+      for (const tip of hand.tips) {
+        const p = px(tip);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(3, W / 160), 0, Math.PI * 2);
+        ctx.fillStyle = '#f2c14e';
+        ctx.fill();
+      }
+    }
+  }
+
+  if (lastMark && now - lastMark.t < 500) {
+    const p = px(lastMark.at);
+    const age = (now - lastMark.t) / 500;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, (W / 60) * (1 + age), 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(2, W / 300);
+    ctx.strokeStyle = lastMark.hit ? `rgba(76,195,138,${1 - age})` : `rgba(240,90,90,${1 - age})`;
+    ctx.stroke();
+  }
+
+  if (calibrating) {
+    quad.forEach((q, i) => {
+      const p = px(q);
+      const r = Math.max(14, W / 34);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = dragging === i ? 'rgba(242,193,78,0.95)' : 'rgba(242,193,78,0.7)';
+      ctx.fill();
+      label(String(i + 1), p.x, p.y, r * 1.1, '#111');
+    });
+  }
+
+  if (!settingsPanel.hidden) updateMeters();
+}
+
+// ---------- Settings panel ----------
+
+function updateMeters(): void {
+  const bar = (id: string, level: number, det: SpikeDetector) => {
+    const threshold = Math.max(det.options.floor, det.background * det.options.ratio);
+    $(id).style.width = `${Math.min(100, (level / threshold) * 50)}%`;
+  };
+  bar('meter-mic', micLevel, micDetector);
+  bar('meter-motion', motionLevel, motionDetector);
+}
+
+function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'motionOn', after?: () => void): void {
+  const el = $<HTMLInputElement>(id);
+  el.checked = settings[key];
+  el.addEventListener('change', () => {
+    settings[key] = el.checked;
+    save('desk-typing.settings', settings);
+    after?.();
+  });
+}
+
+function bindRange(id: string, outId: string, key: 'micRatio' | 'motionRatio' | 'minScore' | 'lagMs', after?: () => void): void {
+  const el = $<HTMLInputElement>(id);
+  const show = () => ($(outId).textContent = String(settings[key]));
+  el.value = String(settings[key]);
+  show();
+  el.addEventListener('input', () => {
+    settings[key] = Number(el.value);
+    save('desk-typing.settings', settings);
+    show();
+    after?.();
+  });
+}
+
+function applyRotate(): void {
+  stage.classList.toggle('rotated', settings.rotate);
+}
+
+bindCheck('set-rotate', 'rotate', applyRotate);
+bindCheck('set-back', 'backCamera', () => {
+  if (started) void showCamera(false).catch((err) => setStatus(`Could not switch camera: ${String(err)}`));
+});
+bindCheck('set-hands', 'showHands');
+bindCheck('set-motion', 'motionOn');
+bindRange('set-mic', 'out-mic', 'micRatio', () => (micDetector.options.ratio = settings.micRatio));
+bindRange('set-motion-ratio', 'out-motion', 'motionRatio', () => (motionDetector.options.ratio = settings.motionRatio));
+bindRange('set-score', 'out-score', 'minScore');
+bindRange('set-lag', 'out-lag', 'lagMs');
+applyRotate();
+
+$('btn-settings').addEventListener('click', () => (settingsPanel.hidden = false));
+$('btn-close-settings').addEventListener('click', () => (settingsPanel.hidden = true));
+
+$('btn-clear').addEventListener('click', () => {
+  textState = { text: '', shift: false };
+  renderText();
+});
+
+$('btn-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(textState.text);
+    setStatus('Copied.');
+  } catch {
+    setStatus('Could not copy. Select the text above and copy it by hand.');
+  }
+});
+
+renderText();
+draw();
+
+// A handle for trying things from the browser console (and for automated checks).
+Object.assign(window, {
+  deskTyping: {
+    tap: () => onTrigger(performance.now()),
+    state: () => ({ running, fps, hands, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
+  },
+});
