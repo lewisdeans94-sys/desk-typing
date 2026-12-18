@@ -34,8 +34,9 @@ Add `?cpu` to the address if hand tracking misbehaves on a device.
 | `src/geometry.ts` | Homography between the camera image and the keyboard plane; camera pose from the keyboard outline, so a fingertip a few mm above the desk maps to the key under it. |
 | `src/layout.ts` | The keyboard in key units, point → key lookup, text editing. |
 | `src/decoder.ts` | Word-level autocorrect: picks the dictionary word that best explains a word's taps. |
-| `src/triggers.ts` | Spike detection for "a tap happened now" (microphone, motion sensor). |
+| `src/triggers.ts` | Hearing taps: an onset detector for the microphone (soft 40–400 Hz thuds, tuned on a real recording) and spike detection for the motion sensor. |
 | `src/fingers.ts` | Hand tracking across frames; picks the finger that moved around a tap. |
+| `src/training.ts` | Sentences for training sessions and the tap-by-tap labelling of them. |
 | `src/sample.ts` | Records a sample for tuning: camera video with sound plus a log of landmarks, sound and motion levels, heard taps and chosen keys. |
 | `public/tap-worklet.js` | Listens to the microphone on the audio thread so no tap is missed while the page is busy. |
 | `src/main.ts` | Camera, MediaPipe hand tracking, sensors, drawing, settings. |

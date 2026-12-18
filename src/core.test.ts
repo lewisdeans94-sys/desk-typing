@@ -4,7 +4,8 @@ import { findTap, handFromLandmarks, HandTracker, type Frame } from './fingers';
 import { readFileSync } from 'node:fs';
 import { buildLexicon, decodeWord } from './decoder';
 import { KEYS, keyAt, letterProbs, pressKey } from './layout';
-import { SpikeDetector } from './triggers';
+import { TRAINING_SETS, trainingTap } from './training';
+import { OnsetDetector, SpikeDetector } from './triggers';
 
 describe('homography', () => {
   const quad: Pt[] = [{ x: 0.2, y: 0.3 }, { x: 0.8, y: 0.35 }, { x: 0.7, y: 0.7 }, { x: 0.25, y: 0.75 }];
@@ -224,5 +225,58 @@ describe('autocorrect', () => {
 
   it('leaves a clearly typed unknown word alone', () => {
     expect(decodeWord(taps('zxqvj'), lexicon).word).toBe('zxqvj');
+  });
+});
+
+describe('onset detector', () => {
+  /** A tap as recorded: a jump within one reading, then a ring-down over about 100 ms. */
+  const tapShape = (peak: number) => [peak * 0.5, peak, peak * 0.8, peak * 0.6, ...Array.from({ length: 16 }, (_, i) => peak * 0.3 * 0.8 ** i)];
+  function run(events: { at: number; peak: number }[], lengthMs: number): number[] {
+    const d = new OnsetDetector({ rise: 3, quietRatio: 6, floor: 0.0003, refractoryMs: 70 });
+    const levels = Array.from({ length: Math.ceil(lengthMs / 5.33) }, (_, i) => 0.0001 + 0.00005 * Math.sin(i * 1.7));
+    for (const e of events) tapShape(e.peak).forEach((v, k) => (levels[Math.round(e.at / 5.33) + k]! += v));
+    const fired: number[] = [];
+    levels.forEach((v, i) => d.push(v, i * 5.33) && fired.push(Math.round(i * 5.33)));
+    return fired;
+  }
+
+  it('stays silent in a quiet room', () => {
+    expect(run([], 3000)).toEqual([]);
+  });
+
+  it('hears soft taps, including one landing on the tail of another', () => {
+    const fired = run([{ at: 1000, peak: 0.002 }, { at: 1130, peak: 0.004 }, { at: 1600, peak: 0.0015 }, { at: 2400, peak: 0.006 }], 3000);
+    expect(fired).toHaveLength(4);
+    [1000, 1130, 1600, 2400].forEach((t, i) => expect(Math.abs(fired[i]! - t)).toBeLessThan(15));
+  });
+
+  it('does not let a long burst of typing deafen it', () => {
+    const burst = Array.from({ length: 30 }, (_, i) => ({ at: 500 + i * 150, peak: 0.003 }));
+    expect(run(burst, 5500)).toHaveLength(30);
+  });
+});
+
+describe('training sessions', () => {
+  it('uses only letters and spaces, and every set covers the alphabet', () => {
+    for (const set of TRAINING_SETS) {
+      for (const s of set) expect(s).toMatch(/^[a-z]+( [a-z]+)*$/);
+      expect(new Set(set.join('').replace(/ /g, '')).size).toBe(26);
+    }
+  });
+
+  it('labels taps in order and finishes after the last sentence', () => {
+    let state = { set: 0, sentence: 0, position: 0 };
+    let typed = '';
+    let finished = false;
+    const total = TRAINING_SETS[0]!.join('').length;
+    for (let i = 0; i < total; i++) {
+      expect(finished).toBe(false);
+      const step = trainingTap(state);
+      typed += step.label;
+      state = step.state;
+      finished = step.finished;
+    }
+    expect(typed).toBe(TRAINING_SETS[0]!.join(''));
+    expect(finished).toBe(true);
   });
 });

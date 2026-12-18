@@ -61,7 +61,10 @@ html, body {
 #settings button, .panel button { margin: 6px 6px 6px 0; }
 #prompt { flex: none; margin-bottom: 8px; padding: 8px 10px; border: 1px solid #f2c14e; border-radius: 10px; }
 #prompt[hidden] { display: none; }
-#prompt-text { font-size: 18px; color: #f2c14e; }
+#prompt-text { font-size: 20px; color: #f2c14e; }
+#prompt-text .done { color: #6d7a8e; }
+#prompt-text .next { background: #f2c14e; color: #111; border-radius: 3px; padding: 0 2px; }
+#out[hidden] { display: none; }
 #prompt-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; color: var(--dim); font-size: 13px; }
 #prompt-bar button { flex: none; min-height: 36px; }
 #stage-wrap {

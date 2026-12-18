@@ -12,7 +12,8 @@ import { buildLexicon, decodeWord, type KeyProbs, type Lexicon } from './decoder
 import { findTap, HandTracker, rankFingers, type Frame, type HandSample } from './fingers';
 import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, KEY_PITCH_MM, keyAt, letterProbs, pressKey, type TextState } from './layout';
 import { downloadFile, SAMPLE_MAX_MS, SAMPLE_PROMPT, SampleRecorder, shareFiles, type SampleFiles } from './sample';
-import { recentPeak, SpikeDetector } from './triggers';
+import { TRAINING_SETS, trainingTap, type TrainingState } from './training';
+import { OnsetDetector, recentPeak, SpikeDetector } from './triggers';
 
 // ---------- Settings and saved state ----------
 
@@ -20,8 +21,9 @@ interface Settings {
   rotate: boolean;
   backCamera: boolean;
   showHands: boolean;
-  micRatio: number;
-  motionOn: boolean;
+  /** Microphone sensitivity: how many times the room's quiet level a tap must reach. */
+  tapRatio: number;
+  useMotion: boolean;
   motionRatio: number;
   minScore: number;
   lagMs: number;
@@ -34,8 +36,8 @@ const DEFAULTS: Settings = {
   rotate: true,
   backCamera: false,
   showHands: true,
-  micRatio: 4,
-  motionOn: true,
+  tapRatio: 6,
+  useMotion: false,
   motionRatio: 5,
   minScore: 0.05,
   lagMs: 60,
@@ -232,9 +234,9 @@ function frameLoop(_now?: number, meta?: { presentationTime?: number }): void {
 const TAP_BEFORE_MS = 130;
 const TAP_AFTER_MS = 70;
 /** The microphone and the motion sensor both notice the same tap; merge them. */
-const MERGE_MS = 100;
+const MERGE_MS = 70;
 
-const micDetector = new SpikeDetector({ ratio: settings.micRatio, floor: 0.012, refractoryMs: 90 });
+const micDetector = new OnsetDetector({ rise: 3, quietRatio: settings.tapRatio, floor: 0.0003, refractoryMs: 70 });
 const motionDetector = new SpikeDetector({ ratio: settings.motionRatio, floor: 0.04, refractoryMs: 90 });
 let micLevel = 0;
 let motionLevel = 0;
@@ -254,6 +256,7 @@ function onTrigger(time: number, source: string): void {
   sample.trigger(time, source, used);
   if (!used) return;
   lastTrigger = time;
+  if (training) return trainingHeard(time);
   pending.push(time);
 }
 
@@ -390,12 +393,17 @@ function startAudio(stream: MediaStream): boolean {
   const audio = new AudioCtx();
   void audio.resume();
   const source = audio.createMediaStreamSource(stream);
-  const highpass = audio.createBiquadFilter();
-  highpass.type = 'highpass';
-  highpass.frequency.value = 300; // drop desk rumble and hum, keep the click of a tap
+  // A fingertip on a desk is a soft thud: nearly all of its sound is between 40 and 400 Hz.
+  const lowCut = audio.createBiquadFilter();
+  lowCut.type = 'highpass';
+  lowCut.frequency.value = 40;
+  const highpass = audio.createBiquadFilter(); // the end of the filter chain
+  highpass.type = 'lowpass';
+  highpass.frequency.value = 400;
+  lowCut.connect(highpass);
   const silent = audio.createGain();
   silent.gain.value = 0; // Safari only runs nodes that lead to the output
-  source.connect(highpass);
+  source.connect(lowCut);
 
   const heard = (level: number, time: number) => {
     micLevel = level;
@@ -455,7 +463,7 @@ function startMotion(): void {
     motionLevel = Math.hypot(a.x - smooth.x, a.y - smooth.y, a.z - smooth.z);
     const now = performance.now();
     sample.motion(now, a.x, a.y, a.z);
-    if (motionDetector.push(motionLevel, now) && settings.motionOn) onTrigger(now, 'motion');
+    if (motionDetector.push(motionLevel, now) && settings.useMotion) onTrigger(now, 'motion');
   });
 }
 
@@ -559,7 +567,7 @@ const sideBySide = window.matchMedia('(orientation: landscape) and (max-height: 
 
 /** Size the camera view to show the current part of the picture, unstretched, in the room there is. */
 function fitStage(): void {
-  view = keyboardView(calibrating);
+  view = keyboardView(calibrating || training !== null);
   const wrap = stage.parentElement!;
   const app = $('app');
   const vw = video.videoWidth || 4;
@@ -684,7 +692,7 @@ function draw(): void {
   const px = (p: Pt): Pt => ({ x: ((p.x - view.x) / view.w) * W, y: ((p.y - view.y) / view.h) * H });
   ctx.clearRect(0, 0, W, H);
 
-  if (toImage) {
+  if (toImage && !training) {
     const h = toImage;
     for (const key of KEYS) {
       const corners = [
@@ -760,11 +768,11 @@ function updateMeters(): void {
     const threshold = Math.max(det.options.floor, det.background * det.options.ratio);
     $(id).style.width = `${Math.min(100, (level / threshold) * 50)}%`;
   };
-  bar('meter-mic', micLevel, micDetector);
+  $('meter-mic').style.width = `${Math.min(100, (micLevel / Math.max(micDetector.threshold, 1e-6)) * 50)}%`;
   bar('meter-motion', motionLevel, motionDetector);
 }
 
-function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'motionOn' | 'autocorrect', after?: () => void): void {
+function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'useMotion' | 'autocorrect', after?: () => void): void {
   const el = $<HTMLInputElement>(id);
   el.checked = settings[key];
   el.addEventListener('change', () => {
@@ -774,7 +782,7 @@ function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'mot
   });
 }
 
-type RangeKey = 'micRatio' | 'motionRatio' | 'minScore' | 'lagMs' | 'tipHeightMm';
+type RangeKey = 'tapRatio' | 'motionRatio' | 'minScore' | 'lagMs' | 'tipHeightMm';
 
 function syncRange(id: string, outId: string, key: RangeKey): void {
   $<HTMLInputElement>(id).value = String(settings[key]);
@@ -803,8 +811,8 @@ bindCheck('set-back', 'backCamera', () => {
 });
 bindCheck('set-hands', 'showHands');
 bindCheck('set-autocorrect', 'autocorrect');
-bindCheck('set-motion', 'motionOn');
-bindRange('set-mic', 'out-mic', 'micRatio', () => (micDetector.options.ratio = settings.micRatio));
+bindCheck('set-motion', 'useMotion');
+bindRange('set-mic', 'out-mic', 'tapRatio', () => (micDetector.options.quietRatio = settings.tapRatio));
 bindRange('set-motion-ratio', 'out-motion', 'motionRatio', () => (motionDetector.options.ratio = settings.motionRatio));
 bindRange('set-score', 'out-score', 'minScore');
 bindRange('set-lag', 'out-lag', 'lagMs');
@@ -831,6 +839,7 @@ function startSample(): void {
   textState = { text: '', shift: false };
   renderText();
   sample.start(stream, {
+    prompt: SAMPLE_PROMPT,
     video: { width: video.videoWidth, height: video.videoHeight },
     quad,
     placed,
@@ -839,6 +848,7 @@ function startSample(): void {
   });
   $('prompt-text').textContent = SAMPLE_PROMPT;
   $('prompt').hidden = false;
+  $('btn-redo-sentence').hidden = true;
   setStatus('Recording. Type the sentence above on the desk at a steady pace. Do not correct mistakes.');
   sampleTimer = window.setInterval(() => {
     const ms = performance.now() - sample.startedAt;
@@ -860,8 +870,79 @@ async function stopSample(): Promise<void> {
   setStatus('Sample recorded.');
 }
 
+// ---------- Training sessions: every tap labelled with the character it stood for ----------
+
+let training: TrainingState | null = null;
+
+function showTraining(): void {
+  if (!training) return;
+  const sentences = TRAINING_SETS[training.set % TRAINING_SETS.length]!;
+  const text = sentences[training.sentence]!;
+  const esc = (t: string) => t.replace(/ /g, '\u2423\u200b'); // visible space, and a place to wrap
+  $('prompt-text').innerHTML =
+    `<span class="done">${esc(text.slice(0, training.position))}</span>` +
+    `<span class="next">${esc(text[training.position] ?? '')}</span>` +
+    esc(text.slice(training.position + 1));
+  $('prompt-time').textContent = `Sentence ${training.sentence + 1} of ${sentences.length}`;
+}
+
+function startTraining(): void {
+  settingsPanel.hidden = true;
+  if (!started) return setStatus('Press Start first.');
+  if (!running) btnStart.click();
+  const set = load('desk-typing.training', { next: 0 }).next;
+  training = { set, sentence: 0, position: 0 };
+  sample.start(null, {
+    kind: 'training',
+    set,
+    sentences: TRAINING_SETS[set % TRAINING_SETS.length],
+    video: { width: video.videoWidth, height: video.videoHeight },
+    settings: { ...settings },
+  });
+  $('prompt').hidden = false;
+  $('btn-redo-sentence').hidden = false;
+  out.hidden = true;
+  fitStage();
+  showTraining();
+  setStatus('Type each sentence as you would on a real keyboard. The highlighted letter moves on with every tap heard. If it gets out of step, press Redo sentence.');
+}
+
+/** A tap heard during training stands for the highlighted character. */
+function trainingHeard(time: number): void {
+  if (!training) return;
+  const step = trainingTap(training);
+  sample.label({ t: Math.round(time * 10) / 10, ch: step.label, s: training.sentence, i: training.position });
+  training = step.state;
+  if (step.finished) void stopTraining(true);
+  else showTraining();
+}
+
+async function stopTraining(completed: boolean): Promise<void> {
+  if (!training) return;
+  const set = training.set;
+  training = null;
+  $('prompt').hidden = true;
+  $('btn-redo-sentence').hidden = true;
+  out.hidden = false;
+  fitStage();
+  if (completed) save('desk-typing.training', { next: set + 1 });
+  sampleFiles = await sample.stop({ completed });
+  $('sample-sizes').textContent = `Data: ${(sampleFiles.data.size / 1e6).toFixed(1)} MB. ${completed ? 'Session complete: the next one uses new sentences.' : 'Stopped early.'}`;
+  $<HTMLButtonElement>('btn-sample-video').disabled = true;
+  $('sample-done').hidden = false;
+  setStatus('Training session saved.');
+}
+
+$('btn-training').addEventListener('click', startTraining);
+$('btn-redo-sentence').addEventListener('click', () => {
+  if (!training) return;
+  sample.label({ redo: training.sentence });
+  training = { ...training, position: 0 };
+  showTraining();
+});
+
 $('btn-sample').addEventListener('click', startSample);
-$('btn-stop-sample').addEventListener('click', () => void stopSample());
+$('btn-stop-sample').addEventListener('click', () => void (training ? stopTraining(false) : stopSample()));
 $('btn-sample-share').addEventListener('click', async () => {
   if (!sampleFiles) return;
   const files = [sampleFiles.video, sampleFiles.data].filter((f): f is File => !!f);
@@ -910,6 +991,6 @@ Object.assign(window, {
       return fixed;
     },
     tune: startTuning,
-    state: () => ({ running, fps, hands, camera, tipHeightMm: settings.tipHeightMm, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
+    state: () => ({ running, fps, hands, camera, tipHeightMm: settings.tipHeightMm, text: textState.text, pending: pending.length, micLevel, motionLevel, micThreshold: micDetector.threshold }),
   },
 });

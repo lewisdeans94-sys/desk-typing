@@ -32,15 +32,15 @@ export class SampleRecorder {
     motion: number[];
     triggers: unknown[];
     taps: unknown[];
-  } = { frames: [], mic: [], motion: [], triggers: [], taps: [] };
+    labels: unknown[];
+  } = { frames: [], mic: [], motion: [], triggers: [], taps: [], labels: [] };
 
   /** Start recording. `meta` is whatever describes the set-up (settings, keyboard outline…). */
-  start(stream: MediaStream, meta: Record<string, unknown>): void {
+  start(stream: MediaStream | null, meta: Record<string, unknown>): void {
     this.chunks = [];
     this.startedAt = performance.now();
     this.log = {
       version: 1,
-      prompt: SAMPLE_PROMPT,
       userAgent: navigator.userAgent,
       recordingStartedAt: round(this.startedAt, 1),
       ...meta,
@@ -49,9 +49,11 @@ export class SampleRecorder {
       motion: [],
       triggers: [],
       taps: [],
+      labels: [],
     };
     this.recorder = null;
-    if (typeof MediaRecorder !== 'undefined') {
+    // No stream means a log-only session (training): long videos are too large to share.
+    if (stream && typeof MediaRecorder !== 'undefined') {
       const type = ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
       try {
         this.recorder = new MediaRecorder(stream, { ...(type ? { mimeType: type } : {}), videoBitsPerSecond: 2_500_000 });
@@ -90,6 +92,11 @@ export class SampleRecorder {
 
   trigger(t: number, source: string, used: boolean): void {
     if (this.active) this.log.triggers.push({ t: round(t, 1), source, used });
+  }
+
+  /** Training: a tap and the character it stood for, or a note that a sentence was redone. */
+  label(entry: Record<string, unknown>): void {
+    if (this.active) this.log.labels.push(entry);
   }
 
   tap(entry: Record<string, unknown>): void {

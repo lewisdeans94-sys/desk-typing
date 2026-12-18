@@ -21,7 +21,7 @@
       <section id="output-bar">
         <div id="prompt" hidden>
           <div id="prompt-text"></div>
-          <div id="prompt-bar"><span id="prompt-time">Recording 0:00</span><button id="btn-stop-sample">Stop</button></div>
+          <div id="prompt-bar"><span id="prompt-time">Recording 0:00</span><span><button id="btn-redo-sentence" hidden>Redo sentence</button> <button id="btn-stop-sample">Stop</button></span></div>
         </div>
         <div id="out" aria-live="polite"></div>
         <div id="status">Stand the phone upright at the back of the desk, screen facing you, then press Start.</div>
@@ -72,6 +72,8 @@
         <h2>Help improve accuracy</h2>
         <p class="hint">Records the camera (with sound) and what the app measured while you type a set sentence, for up to two minutes. The files stay on this phone until you save or share them. The video shows everything the camera sees.</p>
         <button id="btn-sample">Record a sample</button>
+        <p class="hint">A training session shows sentences to type, with no sheet needed, and labels every tap with the letter it stood for. It takes about three minutes and saves a data file only (no video or sound).</p>
+        <button id="btn-training">Start a training session</button>
 
         <div><button id="btn-close-settings" class="primary">Done</button></div>
       </aside>
