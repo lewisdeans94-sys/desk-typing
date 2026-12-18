@@ -10,11 +10,17 @@ This is a prototype to find out how accurate the idea can be.
 
 1. Open the page on the phone in Safari (it must be served over https) and press **Start**. Allow the
    camera, microphone and motion sensor.
-2. Prop the phone in landscape, raised 20–30 cm and tilted so the front camera looks down at the desk.
-3. Print the keyboard sheet (Settings → Printable keyboard sheet) at 100% scale and lay it on the desk,
-   or just use the keyboard drawn on screen.
+2. Stand the phone upright at the back of the desk, screen facing you. Portrait is best: the camera
+   sits higher, so it sees the keys from a steeper angle. Keep it as close to vertical as it will stand.
+3. Print the keyboard sheet (Settings → Printable keyboard sheet) at 100% scale and lay it 20–30 cm in
+   front of the phone, or just use the keyboard drawn on screen.
 4. Press **Place keyboard** and drag markers 1–4 onto the sheet's corners. Redo this if the phone moves.
-5. Tap keys. A green ring is a key press, a red ring is a tap that missed the keyboard.
+5. Settings → **Tune aim**, then tap J five times. This measures how far above the desk your fingertip
+   is tracked, which matters a lot from a low camera.
+6. Tap keys. A green ring is a key press, a red ring is a tap that missed the keyboard.
+
+The small grey line under the status shows hands seen, pictures per second and the camera angle. Below
+about 20° the key rows are too squashed to tell apart reliably.
 
 Settings has sliders for tap sensitivity, how far a finger must move to count, and camera delay.
 Add `?cpu` to the address if hand tracking misbehaves on a device.
@@ -23,7 +29,7 @@ Add `?cpu` to the address if hand tracking misbehaves on a device.
 
 | File | Role |
 | --- | --- |
-| `src/geometry.ts` | Homography between the camera image and the keyboard plane. |
+| `src/geometry.ts` | Homography between the camera image and the keyboard plane; camera pose from the keyboard outline, so a fingertip a few mm above the desk maps to the key under it. |
 | `src/layout.ts` | The keyboard in key units, point → key lookup, text editing. |
 | `src/triggers.ts` | Spike detection for "a tap happened now" (microphone, motion sensor). |
 | `src/fingers.ts` | Hand tracking across frames; picks the finger that moved around a tap. |

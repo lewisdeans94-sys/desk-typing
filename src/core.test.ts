@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyHomography, homographyFrom, type Pt } from './geometry';
+import { applyHomography, cameraFromHomography, homographyFrom, imageToPlane, planeToImage, type PlaneCamera, type Pt } from './geometry';
 import { findTap, handFromLandmarks, HandTracker, type Frame } from './fingers';
 import { KEYS, keyAt, pressKey } from './layout';
 import { SpikeDetector } from './triggers';
@@ -25,6 +25,52 @@ describe('homography', () => {
   it('refuses a degenerate quad', () => {
     const line: Pt[] = [{ x: 0, y: 0 }, { x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }];
     expect(homographyFrom(line, rect)).toBeNull();
+  });
+});
+
+describe('camera from the keyboard outline', () => {
+  // A phone 8 key-units (15 cm) above the desk, 13 units behind the keyboard's middle, looking at it.
+  const W = 960;
+  const H = 1280;
+  const f = 900;
+  const eye = { x: 5.5, y: -11, z: -8 }; // plane z points into the desk here, so "up" is negative z
+  const target = { x: 5.5, y: 2, z: 0 };
+  const norm = (v: number[]) => v.map((c) => c / Math.hypot(...v));
+  const crossV = (a: number[], b: number[]) => [a[1]! * b[2]! - a[2]! * b[1]!, a[2]! * b[0]! - a[0]! * b[2]!, a[0]! * b[1]! - a[1]! * b[0]!];
+  const fwd = norm([target.x - eye.x, target.y - eye.y, target.z - eye.z]);
+  const right = norm(crossV(fwd, [0, 0, -1]));
+  const down = crossV(fwd, right);
+  const project = (x: number, y: number, z: number): Pt => {
+    const d = [x - eye.x, y - eye.y, z - eye.z];
+    const c = [right, down, fwd].map((axis) => axis[0]! * d[0]! + axis[1]! * d[1]! + axis[2]! * d[2]!);
+    return { x: (f * c[0]!) / c[2]! + W / 2, y: (f * c[1]!) / c[2]! + H / 2 };
+  };
+  const rect: Pt[] = [{ x: 0, y: 0 }, { x: 11, y: 0 }, { x: 11, y: 4 }, { x: 0, y: 4 }];
+  const toPixels = homographyFrom(rect, rect.map((c) => project(c.x, c.y, 0)))!;
+  const cam = cameraFromHomography(toPixels, W, H, { x: 5.5, y: 2 }) as PlaneCamera;
+
+  it('recovers focal length and viewing angle', () => {
+    expect(cam.f).toBeCloseTo(f, 3);
+    expect(cam.elevationDeg).toBeCloseTo((Math.atan2(8, 13) * 180) / Math.PI, 3);
+  });
+
+  it('puts a raised fingertip on the key under it, where the flat mapping is a row out', () => {
+    const lift = 7 / 19; // 7 mm in key units
+    const seen = project(6.75, 1.5, -lift); // middle of a fingertip resting on J
+    const flat = applyHomography(homographyFrom(rect.map((c) => project(c.x, c.y, 0)), rect)!, seen);
+    expect(Math.abs(flat.y - 1.5)).toBeGreaterThan(0.4);
+    const fixed = imageToPlane(cam, seen, lift)!;
+    expect(fixed.x).toBeCloseTo(6.75, 6);
+    expect(fixed.y).toBeCloseTo(1.5, 6);
+    const again = planeToImage(cam, { x: 6.75, y: 1.5 }, lift);
+    expect(again.x).toBeCloseTo(seen.x, 4);
+    expect(again.y).toBeCloseTo(seen.y, 4);
+  });
+
+  it('gives up on a square-on view, which has no perspective to measure', () => {
+    const flatOn = homographyFrom(rect, rect.map((c) => ({ x: 100 + c.x * 60, y: 300 + c.y * 60 })))!;
+    expect(cameraFromHomography(flatOn, W, H, { x: 5.5, y: 2 })).toBeNull();
+    expect(cameraFromHomography(flatOn, W, H, { x: 5.5, y: 2 }, 900)?.f).toBe(900);
   });
 });
 

@@ -1,7 +1,15 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { applyHomography, homographyFrom, type Homography, type Pt } from './geometry';
+import {
+  applyHomography,
+  cameraFromHomography,
+  homographyFrom,
+  imageToPlane,
+  type Homography,
+  type PlaneCamera,
+  type Pt,
+} from './geometry';
 import { findTap, HandTracker, rankFingers, type Frame, type HandSample } from './fingers';
-import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, keyAt, pressKey, type TextState } from './layout';
+import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, KEY_PITCH_MM, keyAt, pressKey, type TextState } from './layout';
 import { recentPeak, SpikeDetector } from './triggers';
 
 // ---------- Settings and saved state ----------
@@ -15,6 +23,8 @@ interface Settings {
   motionRatio: number;
   minScore: number;
   lagMs: number;
+  /** How far above the desk the tracked middle of a fingertip is when it touches (mm). */
+  tipHeightMm: number;
 }
 
 const DEFAULTS: Settings = {
@@ -26,6 +36,7 @@ const DEFAULTS: Settings = {
   motionRatio: 5,
   minScore: 0.05,
   lagMs: 60,
+  tipHeightMm: 7,
 };
 
 function load<T>(key: string, fallback: T): T {
@@ -74,11 +85,32 @@ const KEY_CORNERS: Pt[] = [
   { x: 0, y: KEYBOARD_HEIGHT },
 ];
 
+/** Where the camera is, worked out from the keyboard's outline. Null until the video is running. */
+let camera: PlaneCamera | null = null;
+
 function updateHomography(): void {
   toKeys = homographyFrom(quad, KEY_CORNERS);
   toImage = homographyFrom(KEY_CORNERS, quad);
+  const video = document.getElementById('video') as HTMLVideoElement | null;
+  const w = video?.videoWidth ?? 0;
+  const h = video?.videoHeight ?? 0;
+  const toPixels = w ? homographyFrom(KEY_CORNERS, quad.map((q) => ({ x: q.x * w, y: q.y * h }))) : null;
+  // Fallback lens: a phone's front camera sees about 73° along its long side.
+  camera = toPixels
+    ? cameraFromHomography(toPixels, w, h, { x: KEYBOARD_WIDTH / 2, y: KEYBOARD_HEIGHT / 2 }, 0.68 * Math.max(w, h))
+    : null;
 }
 updateHomography();
+
+/** The spot on the keyboard (key units) under a fingertip seen at `at` (picture coordinates 0..1). */
+function tipOnKeyboard(at: Pt, tipHeightMm = settings.tipHeightMm): Pt | null {
+  if (camera) {
+    const video = document.getElementById('video') as HTMLVideoElement;
+    const p = imageToPlane(camera, { x: at.x * video.videoWidth, y: at.y * video.videoHeight }, tipHeightMm / KEY_PITCH_MM);
+    if (p) return p;
+  }
+  return toKeys ? applyHomography(toKeys, at) : null;
+}
 
 // ---------- Elements ----------
 
@@ -89,6 +121,7 @@ const ctx = canvas.getContext('2d')!;
 const stage = $('stage');
 const out = $('out');
 const statusEl = $('status');
+const hudEl = $('hud');
 const btnStart = $<HTMLButtonElement>('btn-start');
 const btnCalibrate = $<HTMLButtonElement>('btn-calibrate');
 const settingsPanel = $('settings');
@@ -193,10 +226,25 @@ function resolveTaps(now: number): void {
     const tap = findTap(frames, time, win);
     if (!tap) {
       const best = rankFingers(frames, time, win)[0];
-      setStatus(best ? `Heard a tap, but no finger moved enough (${best.score.toFixed(3)}).` : 'Heard a tap, but saw no hands.');
+      const sawHands = frames.some((f) => f.t > time - 500 && f.hands.length > 0);
+      setStatus(
+        best
+          ? `Heard a tap, but no finger moved enough (${best.score.toFixed(3)}).`
+          : sawHands
+            ? 'Heard a tap, but the camera was too slow to see which finger.'
+            : 'Heard a tap, but saw no hands. Keep whole hands in the picture.',
+      );
       continue;
     }
-    const key = toKeys ? keyAt(...xy(applyHomography(toKeys, tap.at))) : null;
+    if (tuning) {
+      lastMark = { at: tap.at, t: now, hit: true };
+      tuning.push(tap.at);
+      if (tuning.length >= TUNE_TAPS) finishTuning();
+      else setStatus(`Tap the J key: ${tuning.length} of ${TUNE_TAPS}.`);
+      continue;
+    }
+    const spot = tipOnKeyboard(tap.at);
+    const key = spot ? keyAt(spot.x, spot.y) : null;
     lastMark = { at: tap.at, t: now, hit: !!key };
     if (!key) {
       setStatus('Tap landed outside the keyboard.');
@@ -205,12 +253,54 @@ function resolveTaps(now: number): void {
     textState = pressKey(textState, key.id);
     flashKey = { id: key.id, t: now };
     renderText();
-    setStatus(`${key.label}  ·  movement ${tap.score.toFixed(3)}  ·  ${fps.toFixed(0)} fps`);
+    setStatus(`${key.label}  ·  movement ${tap.score.toFixed(3)}`);
   }
 }
 
-function xy(p: Pt): [number, number] {
-  return [p.x, p.y];
+// ---------- Tuning the aim ----------
+
+const TUNE_TAPS = 5;
+/** Fingertip positions collected while the user taps J; null when not tuning. */
+let tuning: Pt[] | null = null;
+
+function startTuning(): void {
+  if (!started || !camera) {
+    setStatus(started ? 'Place the keyboard first.' : 'Press Start first.');
+    return;
+  }
+  tuning = [];
+  setStatus(`Tap the J key ${TUNE_TAPS} times, the way you normally type.`);
+}
+
+/** Pick the fingertip height that puts the collected taps closest to the middle of J. */
+function finishTuning(): void {
+  const taps = tuning ?? [];
+  tuning = null;
+  const j = KEYS.find((k) => k.id === 'j')!;
+  const target = { x: j.x + j.w / 2, y: j.y + 0.5 };
+  let bestMm = settings.tipHeightMm;
+  let bestErr = Infinity;
+  for (let mm = 0; mm <= 20; mm += 0.5) {
+    let err = 0;
+    for (const at of taps) {
+      const p = tipOnKeyboard(at, mm);
+      err += p ? Math.hypot(p.x - target.x, p.y - target.y) : 99;
+    }
+    if (err < bestErr) {
+      bestErr = err;
+      bestMm = mm;
+    }
+  }
+  const off = bestErr / Math.max(taps.length, 1);
+  if (off > 1) {
+    // Nowhere near J at any height: the outline is wrong, not the aim. Leave the setting alone.
+    setStatus(`Those taps were ${off.toFixed(1)} keys from J, so the aim was not changed. Re-place the keyboard and try again.`);
+    return;
+  }
+  settings.tipHeightMm = bestMm;
+  save('desk-typing.settings', settings);
+  syncRange('set-tip', 'out-tip', 'tipHeightMm');
+  setStatus(`Aim tuned: fingertip height ${bestMm} mm.`);
 }
 
 function startAudio(stream: MediaStream): boolean {
@@ -273,9 +363,9 @@ let audioStarted = false;
 async function openCamera(withAudio: boolean): Promise<MediaStream> {
   const videoWants: MediaTrackConstraints = {
     facingMode: settings.backCamera ? 'environment' : 'user',
+    // 4:3 uses the whole sensor, so the camera sees more of the desk than the 16:9 video crop.
     width: { ideal: 1280 },
-    height: { ideal: 720 },
-    frameRate: { ideal: 60 },
+    height: { ideal: 960 },
   };
   // Phones "clean up" microphone sound for calls, which removes exactly the taps we listen for.
   const audioWants: MediaTrackConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
@@ -333,7 +423,7 @@ async function start(): Promise<void> {
     const heard = [audioStarted ? 'microphone' : '', motionOk ? 'motion sensor' : ''].filter(Boolean).join(' and ');
     setStatus(
       heard
-        ? `Ready. Listening for taps with the ${heard}. Press "Place keyboard" to line the keys up.`
+        ? `Ready. Listening for taps with the ${heard}. Press "Place keyboard" to line the keys up, then Settings → Tune aim.`
         : 'No microphone or motion sensor allowed, so taps cannot be heard. Allow the microphone and reload.',
     );
   } catch (err) {
@@ -358,7 +448,10 @@ function fitStage(): void {
   stage.style.width = `${Math.floor(width)}px`;
   stage.style.height = `${Math.floor(width / aspect)}px`;
 }
-video.addEventListener('resize', fitStage);
+video.addEventListener('resize', () => {
+  fitStage();
+  updateHomography();
+});
 new ResizeObserver(fitStage).observe(stage.parentElement!);
 
 // ---------- Placing the keyboard ----------
@@ -501,11 +594,19 @@ function draw(): void {
     quad.forEach((q, i) => {
       const p = px(q);
       const r = Math.max(14, W / 34);
+      // A ring with a dot, so the corner you are lining up stays visible; the number sits beside it.
       ctx.beginPath();
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-      ctx.fillStyle = dragging === i ? 'rgba(242,193,78,0.95)' : 'rgba(242,193,78,0.7)';
+      ctx.fillStyle = dragging === i ? 'rgba(242,193,78,0.3)' : 'rgba(242,193,78,0.15)';
       ctx.fill();
-      label(String(i + 1), p.x, p.y, r * 1.1, '#111');
+      ctx.lineWidth = Math.max(2, W / 320);
+      ctx.strokeStyle = '#f2c14e';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, Math.max(2, W / 320), 0, Math.PI * 2);
+      ctx.fillStyle = '#f2c14e';
+      ctx.fill();
+      label(String(i + 1), p.x, p.y + (settings.rotate ? r * 0.55 : -r * 0.55), r * 0.7, '#f2c14e');
     });
   }
 
@@ -533,11 +634,17 @@ function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'mot
   });
 }
 
-function bindRange(id: string, outId: string, key: 'micRatio' | 'motionRatio' | 'minScore' | 'lagMs', after?: () => void): void {
+type RangeKey = 'micRatio' | 'motionRatio' | 'minScore' | 'lagMs' | 'tipHeightMm';
+
+function syncRange(id: string, outId: string, key: RangeKey): void {
+  $<HTMLInputElement>(id).value = String(settings[key]);
+  $(outId).textContent = String(settings[key]);
+}
+
+function bindRange(id: string, outId: string, key: RangeKey, after?: () => void): void {
   const el = $<HTMLInputElement>(id);
   const show = () => ($(outId).textContent = String(settings[key]));
-  el.value = String(settings[key]);
-  show();
+  syncRange(id, outId, key);
   el.addEventListener('input', () => {
     settings[key] = Number(el.value);
     save('desk-typing.settings', settings);
@@ -560,6 +667,11 @@ bindRange('set-mic', 'out-mic', 'micRatio', () => (micDetector.options.ratio = s
 bindRange('set-motion-ratio', 'out-motion', 'motionRatio', () => (motionDetector.options.ratio = settings.motionRatio));
 bindRange('set-score', 'out-score', 'minScore');
 bindRange('set-lag', 'out-lag', 'lagMs');
+bindRange('set-tip', 'out-tip', 'tipHeightMm');
+$('btn-tune').addEventListener('click', () => {
+  settingsPanel.hidden = true;
+  startTuning();
+});
 applyRotate();
 
 $('btn-settings').addEventListener('click', () => (settingsPanel.hidden = false));
@@ -579,6 +691,16 @@ $('btn-copy').addEventListener('click', async () => {
   }
 });
 
+/** A steady readout of what the camera is managing, so problems show before you type. */
+setInterval(() => {
+  if (!started) return;
+  const seen = hands.length === 1 ? '1 hand' : `${hands.length} hands`;
+  const angle = camera
+    ? `camera angle ${camera.elevationDeg.toFixed(0)}°${camera.elevationDeg < 20 ? ' (low: raise the phone or move the keyboard closer)' : ''}`
+    : 'camera angle unknown';
+  hudEl.textContent = `${seen} · ${fps.toFixed(0)} pictures/s · ${angle}`;
+}, 500);
+
 renderText();
 draw();
 
@@ -586,6 +708,7 @@ draw();
 Object.assign(window, {
   deskTyping: {
     tap: () => onTrigger(performance.now()),
-    state: () => ({ running, fps, hands, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
+    tune: startTuning,
+    state: () => ({ running, fps, hands, camera, tipHeightMm: settings.tipHeightMm, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
   },
 });

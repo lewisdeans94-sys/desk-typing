@@ -99,7 +99,13 @@ function extent(points: readonly Pt[]): number {
  * of the whole hand counts a little (one-finger pecking), which also tells the hands apart.
  */
 export function rankFingers(frames: readonly Frame[], tapTime: number, win: TapWindow): TapGuess[] {
-  const inWindow = frames.filter((f) => f.t >= tapTime - win.beforeMs && f.t <= tapTime + win.afterMs);
+  let inWindow = frames.filter((f) => f.t >= tapTime - win.beforeMs && f.t <= tapTime + win.afterMs);
+  if (inWindow.length < 3) {
+    // A slow camera puts too few pictures in the window: take the nearest one on each side too.
+    const before = frames.filter((f) => f.t < tapTime - win.beforeMs).pop();
+    const after = frames.find((f) => f.t > tapTime + win.afterMs);
+    inWindow = [...(before ? [before] : []), ...inWindow, ...(after ? [after] : [])];
+  }
   if (inWindow.length < 2) return [];
 
   const tracks = new Map<string, { handId: number; finger: number; rel: Pt[]; abs: Pt[]; at: Pt; atDt: number }>();

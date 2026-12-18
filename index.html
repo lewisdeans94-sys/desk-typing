@@ -20,7 +20,8 @@
 
       <section id="output-bar">
         <div id="out" aria-live="polite"></div>
-        <div id="status">Prop the phone up so the camera looks down at your hands, then press Start.</div>
+        <div id="status">Stand the phone upright at the back of the desk, screen facing you, then press Start.</div>
+        <div id="hud"></div>
       </section>
 
       <nav id="buttons">
@@ -52,6 +53,12 @@
         <label>Finger movement needed <output id="out-score"></output>
           <input type="range" id="set-score" min="0.01" max="0.2" step="0.005" />
         </label>
+        <label>Fingertip height (mm) <output id="out-tip"></output>
+          <input type="range" id="set-tip" min="0" max="20" step="0.5" />
+        </label>
+        <p class="hint">Corrects for the camera looking across the desk. If taps land a row too near or too far, tune it:</p>
+        <button id="btn-tune">Tune aim (tap J five times)</button>
+
         <label>Camera delay (ms) <output id="out-lag"></output>
           <input type="range" id="set-lag" min="0" max="200" step="10" />
         </label>

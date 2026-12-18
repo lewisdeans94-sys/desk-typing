@@ -53,6 +53,8 @@ html, body {
 }
 #out.shift::after { height: 1.25em; background: #f2c14e; }
 #status { margin-top: 4px; color: var(--dim); font-size: 13px; min-height: 1.35em; }
+#hud { margin-top: 2px; color: #6d7a8e; font-size: 12px; font-variant-numeric: tabular-nums; }
+#settings button { margin: 6px 0; }
 #stage-wrap {
   grid-row: 2;
   min-height: 0;
