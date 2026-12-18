@@ -865,6 +865,9 @@ async function stopSample(): Promise<void> {
   sampleFiles = await sample.stop({ typed: textState.text });
   const mb = (f: File | null) => (f ? `${(f.size / 1e6).toFixed(1)} MB` : 'not available on this browser');
   $('sample-sizes').textContent = `Video: ${mb(sampleFiles.video)}. Data: ${mb(sampleFiles.data)}.`;
+  $('sample-title').textContent = 'Sample recorded';
+  $('btn-sample-share').textContent = 'Share or save both files';
+  $('btn-sample-video').hidden = false;
   $<HTMLButtonElement>('btn-sample-video').disabled = !sampleFiles.video;
   $('sample-done').hidden = false;
   setStatus('Sample recorded.');
@@ -928,7 +931,10 @@ async function stopTraining(completed: boolean): Promise<void> {
   if (completed) save('desk-typing.training', { next: set + 1 });
   sampleFiles = await sample.stop({ completed });
   $('sample-sizes').textContent = `Data: ${(sampleFiles.data.size / 1e6).toFixed(1)} MB. ${completed ? 'Session complete: the next one uses new sentences.' : 'Stopped early.'}`;
-  $<HTMLButtonElement>('btn-sample-video').disabled = true;
+  // A training session has no video, so offer only the data file.
+  $('sample-title').textContent = 'Training session saved';
+  $('btn-sample-share').textContent = 'Share or save the data file';
+  $('btn-sample-video').hidden = true;
   $('sample-done').hidden = false;
   setStatus('Training session saved.');
 }

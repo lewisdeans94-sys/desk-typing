@@ -143,3 +143,4 @@ button:disabled { opacity: 0.45; }
   #buttons { grid-row: 1; grid-column: 3; flex-direction: column; flex-wrap: nowrap; border-top: 0; border-left: 1px solid var(--line); overflow: auto; }
   button { flex: 1 1 0; min-height: 36px; }
 }
+button[hidden] { display: none; }
