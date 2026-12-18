@@ -14,7 +14,9 @@ This is a prototype to find out how accurate the idea can be.
    sits higher, so it sees the keys from a steeper angle. Keep it as close to vertical as it will stand.
 3. Print the keyboard sheet (Settings → Printable keyboard sheet) at 100% scale and lay it 20–30 cm in
    front of the phone, or just use the keyboard drawn on screen.
-4. Press **Place keyboard** and drag markers 1–4 onto the sheet's corners. Redo this if the phone moves.
+4. Press **Place keyboard** and drag markers 1–4 onto the sheet's corners, then **Done placing**. The view
+   then shows only the keyboard strip and the typed text gets the rest of the screen. Redo this if the
+   phone moves.
 5. Settings → **Tune aim**, then tap J five times. This measures how far above the desk your fingertip
    is tracked, which matters a lot from a low camera.
 6. Tap keys. A green ring is a key press, a red ring is a tap that missed the keyboard.

@@ -74,7 +74,35 @@ function toCamera(p: Pt): Pt {
   return settings.rotate ? { x: 1 - p.x, y: 1 - p.y } : p;
 }
 
-let quad: Pt[] = load<{ quad: Pt[] | null }>('desk-typing.quad', { quad: null }).quad ?? defaultQuad();
+const savedQuad = load<{ quad: Pt[] | null }>('desk-typing.quad', { quad: null }).quad;
+let quad: Pt[] = savedQuad ?? defaultQuad();
+/** True once the user has lined the keyboard up; until then the whole picture is shown. */
+let placed = savedQuad !== null;
+
+/** The part of the camera picture shown on screen, in picture coordinates (0..1). */
+interface View {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+const FULL_VIEW: View = { x: 0, y: 0, w: 1, h: 1 };
+let view: View = FULL_VIEW;
+
+/** Just the keyboard and a little around it; the whole picture while it is being placed. */
+function keyboardView(showAll: boolean): View {
+  if (showAll || !placed) return FULL_VIEW;
+  const xs = quad.map((q) => q.x);
+  const ys = quad.map((q) => q.y);
+  const bw = Math.max(...xs) - Math.min(...xs);
+  const bh = Math.max(...ys) - Math.min(...ys);
+  if (bw < 0.05 || bh < 0.02) return FULL_VIEW;
+  const x0 = Math.max(0, Math.min(...xs) - bw * 0.06);
+  const x1 = Math.min(1, Math.max(...xs) + bw * 0.06);
+  const y0 = Math.max(0, Math.min(...ys) - bh * 0.25);
+  const y1 = Math.min(1, Math.max(...ys) + bh * 0.25);
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
 let toKeys: Homography | null = null; // camera image → key units
 let toImage: Homography | null = null; // key units → camera image
 
@@ -440,19 +468,32 @@ btnStart.addEventListener('click', () => {
   setStatus(running ? 'Typing on.' : 'Paused.');
 });
 
-/** Fit the camera picture inside its area without stretching it. */
+const sideBySide = window.matchMedia('(orientation: landscape) and (max-height: 520px)');
+
+/** Size the camera view to show the current part of the picture, unstretched, in the room there is. */
 function fitStage(): void {
+  view = keyboardView(calibrating);
   const wrap = stage.parentElement!;
-  const aspect = video.videoWidth ? video.videoWidth / video.videoHeight : 4 / 3;
-  const width = Math.min(wrap.clientWidth, wrap.clientHeight * aspect);
+  const app = $('app');
+  const vw = video.videoWidth || 4;
+  const vh = video.videoHeight || 3;
+  const aspect = (view.w * vw) / (view.h * vh);
+  // Upright phone: the view takes what it needs, up to most of the screen, and the text gets the rest.
+  const maxHeight = sideBySide.matches ? wrap.clientHeight : app.clientHeight * 0.6;
+  const width = Math.min(wrap.clientWidth, maxHeight * aspect);
   stage.style.width = `${Math.floor(width)}px`;
   stage.style.height = `${Math.floor(width / aspect)}px`;
+  // The video is larger than the view and shifted so only the chosen part shows.
+  video.style.width = `${100 / view.w}%`;
+  video.style.height = `${100 / view.h}%`;
+  video.style.left = `${(-view.x / view.w) * 100}%`;
+  video.style.top = `${(-view.y / view.h) * 100}%`;
 }
 video.addEventListener('resize', () => {
   fitStage();
   updateHomography();
 });
-new ResizeObserver(fitStage).observe(stage.parentElement!);
+new ResizeObserver(fitStage).observe($('app'));
 
 // ---------- Placing the keyboard ----------
 
@@ -466,14 +507,25 @@ btnCalibrate.addEventListener('click', () => {
   setStatus(
     calibrating
       ? 'Drag markers 1–4 onto the corners of your keyboard (1 = Q corner, then clockwise). Typing is off meanwhile.'
-      : 'Keyboard placed.',
+      : 'Keyboard placed. The view now shows just the keyboard.',
   );
+  if (!calibrating) {
+    placed = true;
+    save('desk-typing.quad', { quad });
+  }
+  fitStage();
 });
 
 /** Pointer position in raw camera coordinates (0..1), undoing the turned view. */
 function pointerToCamera(e: PointerEvent): Pt {
   const r = canvas.getBoundingClientRect();
-  return toCamera({ x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+  let nx = (e.clientX - r.left) / r.width;
+  let ny = (e.clientY - r.top) / r.height;
+  if (settings.rotate) {
+    nx = 1 - nx;
+    ny = 1 - ny;
+  }
+  return { x: view.x + nx * view.w, y: view.y + ny * view.h };
 }
 
 canvas.addEventListener('pointerdown', (e) => {
@@ -497,7 +549,8 @@ canvas.addEventListener('pointerdown', (e) => {
 canvas.addEventListener('pointermove', (e) => {
   if (dragging < 0) return;
   const p = pointerToCamera(e);
-  quad[dragging] = { x: Math.min(1, Math.max(0, p.x)), y: Math.min(1, Math.max(0, p.y)) };
+  // A corner may sit a little outside the picture if the sheet is partly out of frame.
+  quad[dragging] = { x: Math.min(1.25, Math.max(-0.25, p.x)), y: Math.min(1.25, Math.max(-0.25, p.y)) };
   updateHomography();
 });
 
@@ -541,7 +594,7 @@ function draw(): void {
   if (pending.length) resolveTaps(now);
   const W = canvas.width;
   const H = canvas.height;
-  const px = (p: Pt): Pt => ({ x: p.x * W, y: p.y * H });
+  const px = (p: Pt): Pt => ({ x: ((p.x - view.x) / view.w) * W, y: ((p.y - view.y) / view.h) * H });
   ctx.clearRect(0, 0, W, H);
 
   if (toImage) {
@@ -702,6 +755,7 @@ setInterval(() => {
 }, 500);
 
 renderText();
+fitStage();
 draw();
 
 // A handle for trying things from the browser console (and for automated checks).
