@@ -20,6 +20,8 @@ import { OnsetDetector, recentPeak, SpikeDetector } from './triggers';
 interface Settings {
   rotate: boolean;
   backCamera: boolean;
+  /** A specific camera picked in Settings (its device id), or '' to choose by front/back. */
+  cameraId: string;
   showHands: boolean;
   /** Microphone sensitivity: how many times the room's quiet level a tap must reach. */
   tapRatio: number;
@@ -35,6 +37,7 @@ interface Settings {
 const DEFAULTS: Settings = {
   rotate: true,
   backCamera: false,
+  cameraId: '',
   showHands: true,
   tapRatio: 6,
   useMotion: false,
@@ -438,14 +441,28 @@ function startAudio(stream: MediaStream): boolean {
       const meter = new AudioWorkletNode(audio, 'tap-meter', { numberOfOutputs: 1 });
       highpass.connect(meter).connect(silent).connect(audio.destination);
       // Messages carry the audio clock. They can arrive late but never early, so the smallest
-      // gap seen between the page clock and the audio clock is the true offset between them.
-      let offset = Infinity;
+      // gap recently seen between the page clock and the audio clock is the offset between them.
+      // "Recently" matters: the phone pauses the audio clock whenever the app is in the background
+      // (or a call or notification takes the sound), so an all-time minimum would go stale by
+      // however long that pause was. Two one-second buckets give a minimum over the last 1-2 s.
+      let bucketMin = Infinity;
+      let lastBucketMin = Infinity;
+      let inBucket = 0;
       meter.port.onmessage = (e: MessageEvent<[number, number]>) => {
         const [audioTime, level] = e.data;
-        const now = performance.now();
-        offset = Math.min(offset + 0.002, now - audioTime * 1000); // creep allows for clock drift
-        heard(level, audioTime * 1000 + offset);
+        const gap = performance.now() - audioTime * 1000;
+        if (gap < bucketMin) bucketMin = gap;
+        if (++inBucket >= 190) {
+          lastBucketMin = bucketMin;
+          bucketMin = Infinity;
+          inBucket = 0;
+        }
+        heard(level, audioTime * 1000 + Math.min(bucketMin, lastBucketMin));
       };
+      // Coming back to the page: wake the sound up again if the phone suspended it.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') void audio.resume();
+      });
     })
     .catch(pollAnalyser);
   return true;
@@ -485,18 +502,28 @@ let audioStarted = false;
 
 async function openCamera(withAudio: boolean): Promise<MediaStream> {
   const videoWants: MediaTrackConstraints = {
-    facingMode: settings.backCamera ? 'environment' : 'user',
+    ...(settings.cameraId ? { deviceId: { exact: settings.cameraId } } : { facingMode: settings.backCamera ? 'environment' : 'user' }),
     // 4:3 uses the whole sensor, so the camera sees more of the desk than the 16:9 video crop.
     width: { ideal: 1280 },
     height: { ideal: 960 },
   };
   // Phones "clean up" microphone sound for calls, which removes exactly the taps we listen for.
   const audioWants: MediaTrackConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-  if (!withAudio) return navigator.mediaDevices.getUserMedia({ video: videoWants });
+  if (!withAudio) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ video: videoWants });
+    } catch (err) {
+      if (!settings.cameraId) throw err;
+      // The saved camera is gone (ids can change): fall back to choosing by front/back.
+      settings.cameraId = '';
+      save('desk-typing.settings', settings);
+      return openCamera(false);
+    }
+  }
   try {
     return await navigator.mediaDevices.getUserMedia({ video: videoWants, audio: audioWants });
   } catch {
-    return navigator.mediaDevices.getUserMedia({ video: videoWants });
+    return openCamera(false); // no microphone, or the saved camera is gone
   }
 }
 
@@ -806,6 +833,25 @@ function applyRotate(): void {
 }
 
 bindCheck('set-rotate', 'rotate', applyRotate);
+/** List the phone's cameras in Settings (their names are only available once the camera is allowed). */
+async function listCameras(): Promise<void> {
+  const select = $<HTMLSelectElement>('set-camera');
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId);
+    select.replaceChildren(new Option('Automatic (front or back, as ticked above)', ''));
+    cams.forEach((c, i) => select.append(new Option(c.label || `Camera ${i + 1}`, c.deviceId)));
+    select.value = cams.some((c) => c.deviceId === settings.cameraId) ? settings.cameraId : '';
+  } catch {
+    // No list available: the front/back tick box still works.
+  }
+}
+$<HTMLSelectElement>('set-camera').addEventListener('change', (e) => {
+  settings.cameraId = (e.target as HTMLSelectElement).value;
+  save('desk-typing.settings', settings);
+  if (started) void showCamera(false).catch((err) => setStatus(`Could not switch camera: ${String(err)}`));
+});
+$('btn-settings').addEventListener('click', () => void listCameras());
+
 bindCheck('set-back', 'backCamera', () => {
   if (started) void showCamera(false).catch((err) => setStatus(`Could not switch camera: ${String(err)}`));
 });

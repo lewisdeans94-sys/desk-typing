@@ -144,3 +144,4 @@ button:disabled { opacity: 0.45; }
   button { flex: 1 1 0; min-height: 36px; }
 }
 button[hidden] { display: none; }
+#settings select { display: block; width: 100%; max-width: 520px; min-height: 40px; margin-top: 6px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: #1a202a; color: var(--text); font: inherit; }
