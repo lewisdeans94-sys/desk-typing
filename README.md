@@ -33,6 +33,7 @@ Add `?cpu` to the address if hand tracking misbehaves on a device.
 | --- | --- |
 | `src/geometry.ts` | Homography between the camera image and the keyboard plane; camera pose from the keyboard outline, so a fingertip a few mm above the desk maps to the key under it. |
 | `src/layout.ts` | The keyboard in key units, point → key lookup, text editing. |
+| `src/decoder.ts` | Word-level autocorrect: picks the dictionary word that best explains a word's taps. |
 | `src/triggers.ts` | Spike detection for "a tap happened now" (microphone, motion sensor). |
 | `src/fingers.ts` | Hand tracking across frames; picks the finger that moved around a tap. |
 | `src/sample.ts` | Records a sample for tuning: camera video with sound plus a log of landmarks, sound and motion levels, heard taps and chosen keys. |
@@ -51,3 +52,9 @@ npm run build     # typecheck + production build into dist/
 
 `npm run assets` (run automatically) copies the hand-tracking runtime into `public/wasm` and downloads
 the model into `public/models`, so the app serves them itself.
+
+## Word list
+
+`public/words-en.txt` (word and Zipf frequency per line) was generated with the
+[wordfreq](https://github.com/rspeer/wordfreq) library by Robyn Speer. Its data is licensed
+CC BY-SA 4.0 and draws on the sources listed in that project's README.

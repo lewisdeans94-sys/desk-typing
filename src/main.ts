@@ -8,8 +8,9 @@ import {
   type PlaneCamera,
   type Pt,
 } from './geometry';
+import { buildLexicon, decodeWord, type KeyProbs, type Lexicon } from './decoder';
 import { findTap, HandTracker, rankFingers, type Frame, type HandSample } from './fingers';
-import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, KEY_PITCH_MM, keyAt, pressKey, type TextState } from './layout';
+import { KEYBOARD_HEIGHT, KEYBOARD_WIDTH, KEYS, KEY_PITCH_MM, keyAt, letterProbs, pressKey, type TextState } from './layout';
 import { downloadFile, SAMPLE_MAX_MS, SAMPLE_PROMPT, SampleRecorder, shareFiles, type SampleFiles } from './sample';
 import { recentPeak, SpikeDetector } from './triggers';
 
@@ -26,6 +27,7 @@ interface Settings {
   lagMs: number;
   /** How far above the desk the tracked middle of a fingertip is when it touches (mm). */
   tipHeightMm: number;
+  autocorrect: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -38,6 +40,7 @@ const DEFAULTS: Settings = {
   minScore: 0.05,
   lagMs: 60,
   tipHeightMm: 7,
+  autocorrect: true,
 };
 
 function load<T>(key: string, fallback: T): T {
@@ -291,11 +294,48 @@ function resolveTaps(now: number): void {
       setStatus('Tap landed outside the keyboard.');
       continue;
     }
-    textState = pressKey(textState, key.id);
+    const fixed = typeKey(key.id, spot);
     flashKey = { id: key.id, t: now };
     renderText();
-    setStatus(`${key.label}  ·  movement ${tap.score.toFixed(3)}`);
+    setStatus(fixed ? `${key.label}  ·  corrected “${fixed.from}” to “${fixed.to}”` : `${key.label}  ·  movement ${tap.score.toFixed(3)}`);
+    if (fixed) sample.tap({ t: time, corrected: fixed });
   }
+}
+
+// ---------- Typing with autocorrect ----------
+
+let lexicon: Lexicon | null = null;
+fetch(new URL('./words-en.txt', document.baseURI).href)
+  .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
+  .then((text) => (lexicon = buildLexicon(text)))
+  .catch(() => (lexicon = null)); // no dictionary, no autocorrect; typing still works
+
+/** The taps of the word being typed: what each could have been, and whether it was capitalised. */
+let wordTaps: { probs: KeyProbs; upper: boolean }[] = [];
+
+/** Apply a key press. When it ends a word, the word may be corrected: returns what changed. */
+function typeKey(id: string, spot: Pt | null): { from: string; to: string } | null {
+  let fixed: { from: string; to: string } | null = null;
+  if (/^[a-z]$/.test(id)) {
+    wordTaps.push({ probs: spot ? letterProbs(spot.x, spot.y) : { [id]: 1 }, upper: textState.shift });
+  } else if (id === 'backspace') {
+    wordTaps.pop();
+  } else if (id !== 'shift') {
+    // Space, Enter or punctuation: the word is finished.
+    const n = wordTaps.length;
+    if (settings.autocorrect && lexicon && n > 0 && textState.text.length >= n) {
+      const typed = textState.text.slice(-n);
+      const best = decodeWord(wordTaps.map((t) => t.probs), lexicon).word;
+      const cased = [...best].map((ch, i) => (wordTaps[i]!.upper ? ch.toUpperCase() : ch)).join('');
+      if (cased !== typed) {
+        textState = { ...textState, text: textState.text.slice(0, -n) + cased };
+        fixed = { from: typed, to: cased };
+      }
+    }
+    wordTaps = [];
+  }
+  textState = pressKey(textState, id);
+  return fixed;
 }
 
 // ---------- Tuning the aim ----------
@@ -724,7 +764,7 @@ function updateMeters(): void {
   bar('meter-motion', motionLevel, motionDetector);
 }
 
-function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'motionOn', after?: () => void): void {
+function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'motionOn' | 'autocorrect', after?: () => void): void {
   const el = $<HTMLInputElement>(id);
   el.checked = settings[key];
   el.addEventListener('change', () => {
@@ -762,6 +802,7 @@ bindCheck('set-back', 'backCamera', () => {
   if (started) void showCamera(false).catch((err) => setStatus(`Could not switch camera: ${String(err)}`));
 });
 bindCheck('set-hands', 'showHands');
+bindCheck('set-autocorrect', 'autocorrect');
 bindCheck('set-motion', 'motionOn');
 bindRange('set-mic', 'out-mic', 'micRatio', () => (micDetector.options.ratio = settings.micRatio));
 bindRange('set-motion-ratio', 'out-motion', 'motionRatio', () => (motionDetector.options.ratio = settings.motionRatio));
@@ -786,6 +827,7 @@ function startSample(): void {
   settingsPanel.hidden = true;
   if (!started || !stream) return setStatus('Press Start first.');
   if (!running) btnStart.click();
+  wordTaps = [];
   textState = { text: '', shift: false };
   renderText();
   sample.start(stream, {
@@ -830,6 +872,7 @@ $('btn-sample-data').addEventListener('click', () => sampleFiles && downloadFile
 $('btn-sample-close').addEventListener('click', () => ($('sample-done').hidden = true));
 
 $('btn-clear').addEventListener('click', () => {
+  wordTaps = [];
   textState = { text: '', shift: false };
   renderText();
 });
@@ -861,6 +904,11 @@ draw();
 Object.assign(window, {
   deskTyping: {
     tap: () => onTrigger(performance.now(), 'test'),
+    type: (id: string, spot: Pt | null) => {
+      const fixed = typeKey(id, spot);
+      renderText();
+      return fixed;
+    },
     tune: startTuning,
     state: () => ({ running, fps, hands, camera, tipHeightMm: settings.tipHeightMm, text: textState.text, pending: pending.length, micLevel, motionLevel, micBackground: micDetector.background }),
   },

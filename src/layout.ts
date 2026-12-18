@@ -48,6 +48,25 @@ export function keyAt(u: number, v: number, slack = KEY_SLACK): Key | null {
   return bestD <= slack ? best : null;
 }
 
+/** How unsure a tap's position is, in key units. Rows are harder to tell apart than columns. */
+export const TAP_SPREAD = { x: 0.4, y: 0.6 };
+
+/** The letters a tap at a point in key units could have meant, with probabilities summing to 1. */
+export function letterProbs(u: number, v: number, spread = TAP_SPREAD): Record<string, number> {
+  const probs: Record<string, number> = {};
+  let total = 0;
+  for (const k of KEYS) {
+    if (!/^[a-z]$/.test(k.id)) continue;
+    const dx = (u - (k.x + k.w / 2)) / spread.x;
+    const dy = (v - (k.y + 0.5)) / spread.y;
+    const p = Math.exp(-(dx * dx + dy * dy) / 2);
+    probs[k.id] = p;
+    total += p;
+  }
+  if (total > 0) for (const id in probs) probs[id]! /= total;
+  return probs;
+}
+
 export interface TextState {
   text: string;
   shift: boolean;

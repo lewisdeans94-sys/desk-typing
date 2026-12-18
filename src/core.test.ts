@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { applyHomography, cameraFromHomography, homographyFrom, imageToPlane, planeToImage, type PlaneCamera, type Pt } from './geometry';
 import { findTap, handFromLandmarks, HandTracker, type Frame } from './fingers';
-import { KEYS, keyAt, pressKey } from './layout';
+import { readFileSync } from 'node:fs';
+import { buildLexicon, decodeWord } from './decoder';
+import { KEYS, keyAt, letterProbs, pressKey } from './layout';
 import { SpikeDetector } from './triggers';
 
 describe('homography', () => {
@@ -175,5 +177,52 @@ describe('finger selection', () => {
     const h = handFromLandmarks(1, hand(0.5));
     expect(h.tips).toHaveLength(5);
     expect(h.size).toBeCloseTo(Math.hypot(0.01, 0.1), 6);
+  });
+});
+
+describe('autocorrect', () => {
+  const lexicon = buildLexicon(readFileSync('public/words-en.txt', 'utf8'));
+  const centre = (ch: string) => {
+    const k = KEYS.find((key) => key.id === ch)!;
+    return { x: k.x + k.w / 2, y: k.y + 0.5 };
+  };
+  /** Taps for a word, each pushed off its key by (dx, dy) key units. */
+  const taps = (word: string, offsets: [number, number][] = []) =>
+    [...word].map((ch, i) => {
+      const c = centre(ch);
+      const [dx, dy] = offsets[i] ?? [0, 0];
+      return letterProbs(c.x + dx, c.y + dy);
+    });
+
+  it('gives sensible odds for a tap', () => {
+    const p = letterProbs(centre('g').x, centre('g').y);
+    const sum = Object.values(p).reduce((a, b) => a + b, 0);
+    expect(sum).toBeCloseTo(1, 9);
+    expect(Object.entries(p).sort((a, b) => b[1] - a[1])[0]![0]).toBe('g');
+    expect(p['t']!).toBeGreaterThan(p['p']!);
+  });
+
+  it('keeps clean typing as typed', () => {
+    for (const w of ['the', 'quick', 'brown', 'jumps', 'liquor', 'a']) expect(decodeWord(taps(w), lexicon).word).toBe(w);
+  });
+
+  it('repairs taps that slipped a whole row', () => {
+    // "quick" with the u struck on the home row (j) and the k on the row above (i)
+    const slipped = taps('quick', [[0, 0], [0.25, 1], [0, 0], [0, 0], [-0.25, -1]]);
+    const out = decodeWord(slipped, lexicon);
+    expect(out.literal).not.toBe('quick');
+    expect(out.word).toBe('quick');
+  });
+
+  it('repairs a sentence typed consistently off-centre', () => {
+    const words = 'the quick brown fox jumps over the lazy dog'.split(' ');
+    const fixed = words.map((w) => decodeWord(taps(w, [...w].map(() => [0.1, 0.3] as [number, number])), lexicon).word);
+    expect(fixed.join(' ')).toBe(words.join(' '));
+    // and with no offset at all, less common words must survive untouched
+    for (const w of ['lazy', 'dog', 'jugs', 'dozen', 'fox']) expect(decodeWord(taps(w), lexicon).word).toBe(w);
+  });
+
+  it('leaves a clearly typed unknown word alone', () => {
+    expect(decodeWord(taps('zxqvj'), lexicon).word).toBe('zxqvj');
   });
 });
