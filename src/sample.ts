@@ -94,6 +94,11 @@ export class SampleRecorder {
     if (this.active) this.log.triggers.push({ t: round(t, 1), source, used });
   }
 
+  /** Add details to the recording's header (anything known only after it has started). */
+  note(extra: Record<string, unknown>): void {
+    if (this.active) Object.assign(this.log, extra);
+  }
+
   /** Training: a tap and the character it stood for, or a note that a sentence was redone. */
   label(entry: Record<string, unknown>): void {
     if (this.active) this.log.labels.push(entry);

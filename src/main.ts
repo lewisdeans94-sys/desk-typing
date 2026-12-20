@@ -69,21 +69,29 @@ let decoder: SentenceDecoder | null = null;
 /** What went wrong loading either, shown in place of typing. */
 let loadProblem = '';
 
+let lexiconText: Promise<string> | null = null;
+
+/** Load the model for the camera in use: one trained from in front, one from overhead. */
 async function loadBrain(): Promise<void> {
+  loadProblem = '';
   try {
-    const [modelRes, wordsRes] = await Promise.all([fetch(here('./model.json')), fetch(here('./words-en.txt'))]);
-    if (!modelRes.ok || !wordsRes.ok) throw new Error('files missing');
-    const file = (await modelRes.json()) as ModelFile;
+    lexiconText ??= fetch(here('./words-en.txt')).then((r) => (r.ok ? r.text() : Promise.reject(new Error('word list missing'))));
+    let res = await fetch(here(settings.backCamera ? './model-overhead.json' : './model.json'));
+    if (!res.ok) res = await fetch(here('./model.json'));
+    if (!res.ok) throw new Error('model missing');
+    const file = (await res.json()) as ModelFile;
+    const words = buildLexicon(await lexiconText);
     model = new KeyModel(file);
-    decoder = new SentenceDecoder(buildLexicon(await wordsRes.text()), { ...SENTENCE_DEFAULTS, ...file.decoder });
+    decoder = new SentenceDecoder(words, { ...SENTENCE_DEFAULTS, ...file.decoder });
     const taps = file.taps ? `${file.taps.toLocaleString()} taps` : 'an unknown number of taps';
     $('model-info').textContent = `Current model: trained on ${taps}${file.view ? `, ${file.view} camera view` : ''}. It only suits that camera position.`;
   } catch (err) {
+    lexiconText = null;
     loadProblem = `Could not load the typing model (${err instanceof Error ? err.message : String(err)}). Reload to try again.`;
     setStatus(loadProblem);
   }
 }
-const brainReady = loadBrain();
+let brainReady = loadBrain();
 
 // ---------- Typed text ----------
 
@@ -574,7 +582,12 @@ const applyFlip = () => $('app').classList.toggle('flipped', settings.flipScreen
 bindCheck('set-rotate', 'rotate', applyRotate);
 bindCheck('set-flip', 'flipScreen', applyFlip);
 applyFlip();
-bindCheck('set-back', 'backCamera', switchCamera);
+bindCheck('set-back', 'backCamera', () => {
+  switchCamera();
+  // The front and overhead views need different models; the line being typed starts afresh.
+  settleLine();
+  brainReady = loadBrain().then(renderText);
+});
 bindCheck('set-wide', 'wide', switchCamera);
 bindCheck('set-hands', 'showHands');
 bindCheck('set-whole', 'showWhole', fitStage);
@@ -626,6 +639,18 @@ function showPrompt(on: boolean, redo = false): void {
   out.hidden = on && redo; // training has no typed text to show
 }
 
+/** Which camera is in use and what the phone offers, saved with every recording. */
+async function cameraDetails(): Promise<Record<string, unknown>> {
+  const track = stream?.getVideoTracks()[0];
+  let listed: string[] = [];
+  try {
+    listed = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput').map((d) => d.label);
+  } catch {
+    // leave the list empty
+  }
+  return { label: track?.label ?? '', listed, settings: track?.getSettings?.() ?? {}, capabilities: track?.getCapabilities?.() ?? {} };
+}
+
 // ---------- Recording a video sample ----------
 
 let sampleTimer = 0;
@@ -638,6 +663,7 @@ function startSample(): void {
   decoder?.clear();
   renderText();
   sample.start(stream, { kind: 'sample', prompt: SAMPLE_PROMPT, video: { width: video.videoWidth, height: video.videoHeight }, settings: { ...settings } });
+  void cameraDetails().then((camera) => sample.note({ camera }));
   $('prompt-text').textContent = SAMPLE_PROMPT;
   showPrompt(true);
   setStatus('Recording. Type the sentence above at a steady pace.');
@@ -687,6 +713,7 @@ function startTraining(): void {
     video: { width: video.videoWidth, height: video.videoHeight },
     settings: { ...settings },
   });
+  void cameraDetails().then((camera) => sample.note({ camera }));
   showPrompt(true, true);
   showTraining();
   setStatus('Type each sentence as you would on a real keyboard. The highlighted letter moves on with every tap heard. If it gets out of step, press Redo sentence.');
