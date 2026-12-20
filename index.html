@@ -4,90 +4,78 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="theme-color" content="#0e1116" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="theme-color" content="#f6f7f9" />
     <title>Desk Typing</title>
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
   <body>
     <main id="app">
-      <div id="stage-wrap">
-        <div id="stage">
-          <video id="video" playsinline muted autoplay></video>
-          <canvas id="overlay"></canvas>
-        </div>
-      </div>
-
-      <section id="output-bar">
+      <section id="page">
         <div id="prompt" hidden>
           <div id="prompt-text"></div>
-          <div id="prompt-bar"><span id="prompt-time">Recording 0:00</span><span><button id="btn-redo-sentence" hidden>Redo sentence</button> <button id="btn-stop-sample">Stop</button></span></div>
+          <div id="prompt-bar">
+            <span id="prompt-time"></span>
+            <span><button id="btn-redo-sentence" class="small" hidden>Redo sentence</button> <button id="btn-stop-sample" class="small">Stop</button></span>
+          </div>
         </div>
-        <div id="out" aria-live="polite"></div>
-        <div id="status">Stand the phone upright at the back of the desk, screen facing you, then press Start.</div>
+        <div id="out" aria-live="polite"><span id="out-done"></span><span id="out-word"></span></div>
+      </section>
+
+      <section id="camera">
+        <div id="status">Stand the phone where it can see both hands, then press Start.</div>
+        <div id="stage-wrap">
+          <div id="stage">
+            <video id="video" playsinline muted autoplay></video>
+            <canvas id="overlay"></canvas>
+          </div>
+        </div>
         <div id="hud"></div>
       </section>
 
       <nav id="buttons">
         <button id="btn-start" class="primary">Start</button>
-        <button id="btn-calibrate" disabled>Place keyboard</button>
+        <button id="btn-undo" title="Remove the last tap">Undo</button>
+        <button id="btn-newline" title="Start a new line">Enter</button>
         <button id="btn-copy">Copy</button>
         <button id="btn-clear">Clear</button>
         <button id="btn-settings">Settings</button>
       </nav>
 
-      <aside id="settings" hidden>
-        <h2>Settings</h2>
-        <label class="check"><input type="checkbox" id="set-rotate" /> Turn the view round (shows your hands from your side)</label>
+      <aside id="settings" class="sheet" hidden>
+        <header><h2>Settings</h2><button id="btn-close-settings" class="primary small">Done</button></header>
+
+        <h3>Camera</h3>
         <label class="check"><input type="checkbox" id="set-back" /> Use the back camera</label>
         <label>Camera
           <select id="set-camera"><option value="">Automatic (front or back, as ticked above)</option></select>
         </label>
+        <label class="check"><input type="checkbox" id="set-rotate" /> Turn the camera view round</label>
+        <label class="check"><input type="checkbox" id="set-flip" /> Flip the whole screen (for a phone lying with its top towards you)</label>
+        <label class="check"><input type="checkbox" id="set-whole" /> Show the whole picture, not just my hands</label>
         <label class="check"><input type="checkbox" id="set-hands" /> Show fingertip dots</label>
-        <label class="check"><input type="checkbox" id="set-autocorrect" /> Autocorrect each word when you press space</label>
 
-        <label>Microphone sensitivity <output id="out-mic"></output>
-          <input type="range" id="set-mic" min="1.5" max="12" step="0.5" />
+        <h3>Hearing taps</h3>
+        <label>Sensitivity <output id="out-mic"></output>
+          <input type="range" id="set-mic" min="2" max="12" step="0.5" />
         </label>
         <div class="meter"><div id="meter-mic"></div><i></i></div>
+        <p class="hint">The bar passing the line counts as a tap. Lower numbers are more sensitive.</p>
 
-        <label class="check"><input type="checkbox" id="set-motion" /> Also feel taps through the desk (motion sensor)</label>
-        <label>Motion sensitivity <output id="out-motion"></output>
-          <input type="range" id="set-motion-ratio" min="1.5" max="12" step="0.5" />
-        </label>
-        <div class="meter"><div id="meter-motion"></div><i></i></div>
-        <p class="hint">A bar passing the middle line counts as a tap. Lower numbers are more sensitive.</p>
-
-        <label>Finger movement needed <output id="out-score"></output>
-          <input type="range" id="set-score" min="0.01" max="0.2" step="0.005" />
-        </label>
-        <label>Fingertip height (mm) <output id="out-tip"></output>
-          <input type="range" id="set-tip" min="0" max="20" step="0.5" />
-        </label>
-        <p class="hint">Corrects for the camera looking across the desk. If taps land a row too near or too far, tune it:</p>
-        <button id="btn-tune">Tune aim (tap J five times)</button>
-
-        <label>Camera delay (ms) <output id="out-lag"></output>
-          <input type="range" id="set-lag" min="0" max="200" step="10" />
-        </label>
-
-        <p><a href="./print.html" target="_blank" rel="noopener">Printable keyboard sheet</a></p>
-        <h2>Help improve accuracy</h2>
-        <p class="hint">Records the camera (with sound) and what the app measured while you type a set sentence, for up to two minutes. The files stay on this phone until you save or share them. The video shows everything the camera sees.</p>
-        <button id="btn-sample">Record a sample</button>
-        <p class="hint">A training session shows sentences to type, with no sheet needed, and labels every tap with the letter it stood for. It takes about three minutes and saves a data file only (no video or sound).</p>
+        <h3>Teach it your typing</h3>
+        <p class="hint">A training session shows sentences to type and labels every tap with the letter it stood for. It takes about three minutes and saves a data file only (no video or sound).</p>
         <button id="btn-training">Start a training session</button>
-
-        <div><button id="btn-close-settings" class="primary">Done</button></div>
+        <p class="hint">A sample records up to two minutes of camera video with sound while you type one sentence. The video shows everything the camera sees.</p>
+        <button id="btn-sample">Record a video sample</button>
+        <p id="model-info" class="hint"></p>
       </aside>
 
-      <aside id="sample-done" class="panel" hidden>
-        <h2 id="sample-title">Sample recorded</h2>
+      <aside id="sample-done" class="sheet" hidden>
+        <header><h2 id="sample-title">Saved</h2><button id="btn-sample-close" class="small">Close</button></header>
         <p id="sample-sizes" class="hint"></p>
-        <button id="btn-sample-share" class="primary">Share or save both files</button>
+        <button id="btn-sample-share" class="primary">Share or save</button>
         <button id="btn-sample-video">Download video</button>
         <button id="btn-sample-data">Download data</button>
-        <div><button id="btn-sample-close">Close</button></div>
       </aside>
     </main>
     <script type="module" src="./src/main.ts"></script>
