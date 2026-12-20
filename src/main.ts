@@ -11,6 +11,8 @@ import { OnsetDetector, recentPeak } from './triggers';
 interface Settings {
   rotate: boolean;
   backCamera: boolean;
+  /** With the back camera: prefer the ultra-wide lens, to fit both hands from close above. */
+  wide: boolean;
   /** A specific camera picked in Settings (its device id), or '' to choose by front/back. */
   cameraId: string;
   showHands: boolean;
@@ -22,7 +24,7 @@ interface Settings {
   tapRatio: number;
 }
 
-const DEFAULTS: Settings = { rotate: true, backCamera: false, cameraId: '', showHands: true, flipScreen: false, showWhole: false, tapRatio: 6 };
+const DEFAULTS: Settings = { rotate: true, backCamera: false, wide: true, cameraId: '', showHands: true, flipScreen: false, showWhole: false, tapRatio: 6 };
 
 function load<T>(key: string, fallback: T): T {
   try {
@@ -298,8 +300,7 @@ async function openCamera(withAudio: boolean): Promise<MediaStream> {
   const videoWants: MediaTrackConstraints = {
     ...(settings.cameraId ? { deviceId: { exact: settings.cameraId } } : { facingMode: settings.backCamera ? 'environment' : 'user' }),
     // 4:3 uses the whole sensor, so the camera sees more of the desk than the 16:9 video crop.
-    width: { ideal: 1280 },
-    height: { ideal: 960 },
+    ...VIDEO_SIZE,
   };
   // Phones "clean up" microphone sound for calls, which removes exactly the taps we listen for.
   const audioWants: MediaTrackConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
@@ -326,8 +327,44 @@ async function showCamera(withAudio: boolean): Promise<void> {
   const next = await openCamera(withAudio);
   if (stream && !withAudio) stream.getAudioTracks().forEach((t) => next.addTrack(t));
   stream = next;
+  await widen();
   video.srcObject = stream;
   await video.play();
+  cameraName = stream.getVideoTracks()[0]?.label ?? '';
+}
+
+let cameraName = '';
+const VIDEO_SIZE = { width: { ideal: 1280 }, height: { ideal: 960 } };
+
+/**
+ * Swap the back camera for its ultra-wide lens when asked to. Phones list their lenses as separate
+ * cameras, but only name them once the camera is allowed, so this runs after the first open.
+ * Failing that, zoom the camera out as far as it goes. Any failure leaves the camera as it was.
+ */
+async function widen(): Promise<void> {
+  if (!stream || !settings.wide || !settings.backCamera || settings.cameraId) return;
+  const track = stream.getVideoTracks()[0];
+  if (!track) return;
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    const ultra = cams.find((d) => /ultra/i.test(d.label) && !/front/i.test(d.label));
+    if (ultra && track.getSettings().deviceId !== ultra.deviceId) {
+      track.stop(); // a phone runs one camera at a time
+      stream.removeTrack(track);
+      let wide: MediaStream;
+      try {
+        wide = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: ultra.deviceId }, ...VIDEO_SIZE } });
+      } catch {
+        wide = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', ...VIDEO_SIZE } });
+      }
+      stream.addTrack(wide.getVideoTracks()[0]!);
+      return;
+    }
+    const zoom = (track.getCapabilities?.() as { zoom?: { min: number } } | undefined)?.zoom;
+    if (!ultra && zoom && zoom.min < 1) await track.applyConstraints({ advanced: [{ zoom: zoom.min } as MediaTrackConstraintSet] });
+  } catch {
+    // Keep whatever camera is open.
+  }
 }
 
 async function keepAwake(): Promise<void> {
@@ -470,7 +507,7 @@ function draw(): void {
 /** A steady readout of what the camera is managing, so problems show before you type. */
 setInterval(() => {
   if (!started) return;
-  hudEl.textContent = `${hands.length === 1 ? '1 hand' : `${hands.length} hands`} seen  ·  ${fps.toFixed(0)} pictures a second`;
+  hudEl.textContent = `${hands.length === 1 ? '1 hand' : `${hands.length} hands`} seen  ·  ${fps.toFixed(0)} pictures a second${cameraName ? `  ·  ${cameraName}` : ''}`;
 }, 500);
 
 // ---------- Buttons ----------
@@ -500,7 +537,7 @@ $('btn-copy').addEventListener('click', async () => {
 
 // ---------- Settings ----------
 
-function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'showHands' | 'showWhole' | 'flipScreen', after?: () => void): void {
+function bindCheck(id: string, key: 'rotate' | 'backCamera' | 'wide' | 'showHands' | 'showWhole' | 'flipScreen', after?: () => void): void {
   const el = $<HTMLInputElement>(id);
   el.checked = settings[key];
   el.addEventListener('change', () => {
@@ -538,6 +575,7 @@ bindCheck('set-rotate', 'rotate', applyRotate);
 bindCheck('set-flip', 'flipScreen', applyFlip);
 applyFlip();
 bindCheck('set-back', 'backCamera', switchCamera);
+bindCheck('set-wide', 'wide', switchCamera);
 bindCheck('set-hands', 'showHands');
 bindCheck('set-whole', 'showWhole', fitStage);
 applyRotate();
